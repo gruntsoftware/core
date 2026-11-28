@@ -1,5 +1,5 @@
 //
-//  BWBlockFilter.c
+//  BWCompactBlockFilter.c
 //
 //  Copyright (c) 2026 Grunt Software
 //
@@ -21,7 +21,7 @@
 //  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 //  THE SOFTWARE.
 
-#include "BWBlockFilter.h"
+#include "BWCompactBlockFilter.h"
 #include "BRCrypto.h"
 #include "BRAddress.h"
 #include <stdlib.h>
@@ -78,12 +78,12 @@ static int _readGolombRice(_BitReader *r, uint64_t *value)
         q++;
     }
 
-    for (int i = 0; i < BW_BLOCK_FILTER_P; i++) {
+    for (int i = 0; i < BW_COMPACT_BLOCK_FILTER_P; i++) {
         if (! _readBit(r, &bit)) return 0;
         rem = (rem << 1) | (uint64_t)bit;
     }
 
-    *value = (q << BW_BLOCK_FILTER_P) | rem;
+    *value = (q << BW_COMPACT_BLOCK_FILTER_P) | rem;
     return 1;
 }
 
@@ -100,9 +100,9 @@ static void _writeBit(_BitWriter *w, int bit)
 
 static void _writeGolombRice(_BitWriter *w, uint64_t value)
 {
-    for (uint64_t q = value >> BW_BLOCK_FILTER_P; q > 0; q--) _writeBit(w, 1);
+    for (uint64_t q = value >> BW_COMPACT_BLOCK_FILTER_P; q > 0; q--) _writeBit(w, 1);
     _writeBit(w, 0);
-    for (int i = BW_BLOCK_FILTER_P - 1; i >= 0; i--) _writeBit(w, (value >> i) & 1);
+    for (int i = BW_COMPACT_BLOCK_FILTER_P - 1; i >= 0; i--) _writeBit(w, (value >> i) & 1);
 }
 
 // ---- filter element count header ----
@@ -116,12 +116,12 @@ static int _readElementCount(const uint8_t *filter, size_t filterLen, uint64_t *
     *n = BRVarInt(filter, filterLen, &len);
     if (len == 0 || len > filterLen) return 0;
     // F = N*M must fit in 64 bits; real filters are far below this
-    if (*n > UINT64_MAX/BW_BLOCK_FILTER_M) return 0;
+    if (*n > UINT64_MAX/BW_COMPACT_BLOCK_FILTER_M) return 0;
     *off = len;
     return 1;
 }
 
-uint64_t BWBlockFilterElementCount(const uint8_t *filter, size_t filterLen)
+uint64_t BWCompactBlockFilterElementCount(const uint8_t *filter, size_t filterLen)
 {
     uint64_t n = 0;
     size_t off = 0;
@@ -129,8 +129,8 @@ uint64_t BWBlockFilterElementCount(const uint8_t *filter, size_t filterLen)
     return (_readElementCount(filter, filterLen, &n, &off)) ? n : 0;
 }
 
-int BWBlockFilterMatchAny(const uint8_t *filter, size_t filterLen, UInt256 blockHash,
-                          const uint8_t *const items[], const size_t itemLens[], size_t itemsCount)
+int BWCompactBlockFilterMatchAny(const uint8_t *filter, size_t filterLen, UInt256 blockHash,
+                                 const uint8_t *const items[], const size_t itemLens[], size_t itemsCount)
 {
     uint64_t n = 0, f, value = 0, delta, *queries;
     size_t off = 0, qCount = 0, i, j;
@@ -142,7 +142,7 @@ int BWBlockFilterMatchAny(const uint8_t *filter, size_t filterLen, UInt256 block
     if (! _readElementCount(filter, filterLen, &n, &off)) return -1;
     if (n == 0 || itemsCount == 0) return 0;
 
-    f = n*BW_BLOCK_FILTER_M;
+    f = n*BW_COMPACT_BLOCK_FILTER_M;
     queries = malloc(itemsCount*sizeof(*queries));
     assert(queries != NULL);
 
@@ -179,8 +179,8 @@ static int _itemCompare(const void *a, const void *b)
     return memcmp(x->data, y->data, x->len);
 }
 
-size_t BWBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
-                          const uint8_t *const items[], const size_t itemLens[], size_t itemsCount)
+size_t BWCompactBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
+                                 const uint8_t *const items[], const size_t itemLens[], size_t itemsCount)
 {
     _Item *set = malloc((itemsCount ? itemsCount : 1)*sizeof(*set));
     uint64_t *hashes, n = 0, f, prev = 0;
@@ -202,7 +202,7 @@ size_t BWBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
     }
 
     n = nLen;
-    f = n*BW_BLOCK_FILTER_M;
+    f = n*BW_COMPACT_BLOCK_FILTER_M;
     hashes = malloc((n ? n : 1)*sizeof(*hashes));
     assert(hashes != NULL);
     for (i = 0; i < n; i++) hashes[i] = _hashToRange(blockHash.u8, set[i].data, set[i].len, f);
@@ -224,7 +224,7 @@ size_t BWBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
     return (! buf || nLen + dataLen <= bufLen) ? nLen + dataLen : 0;
 }
 
-UInt256 BWBlockFilterHash(const uint8_t *filter, size_t filterLen)
+UInt256 BWCompactBlockFilterHash(const uint8_t *filter, size_t filterLen)
 {
     UInt256 hash = UINT256_ZERO;
 
@@ -233,7 +233,7 @@ UInt256 BWBlockFilterHash(const uint8_t *filter, size_t filterLen)
     return hash;
 }
 
-UInt256 BWBlockFilterHeader(UInt256 filterHash, UInt256 prevHeader)
+UInt256 BWCompactBlockFilterHeader(UInt256 filterHash, UInt256 prevHeader)
 {
     uint8_t data[sizeof(UInt256)*2];
     UInt256 header = UINT256_ZERO;

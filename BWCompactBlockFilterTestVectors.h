@@ -4,13 +4,13 @@
 // fields: height, block hash, raw block, previous output scripts (comma separated, "" = empty script),
 //         previous filter header, filter, filter header, notes
 
-#ifndef BWBlockFilterTestVectors_h
-#define BWBlockFilterTestVectors_h
+#ifndef BWCompactBlockFilterTestVectors_h
+#define BWCompactBlockFilterTestVectors_h
 
 static const struct {
     unsigned height;
     const char *blockHash, *block, *prevScripts, *prevHeader, *filter, *header, *notes;
-} BWBlockFilterTestVectors[] = {
+} BWCompactBlockFilterTestVectors[] = {
     { 0, "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
         "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e6776"
         "8f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff001d1aa4ae180101000000010000000000000000000000000000"
@@ -189,4 +189,4 @@ static const struct {
         "021e8882ef5a0ed932edeebbecfeda1d7ce528ec7b3daa27641acf1189d7b5dc", "Empty data" },
 };
 
-#endif // BWBlockFilterTestVectors_h
+#endif // BWCompactBlockFilterTestVectors_h

@@ -24,7 +24,7 @@ LIB_SRCS = BRAddress.c \
            BRBIP39Mnemonic.c \
            BRBase58.c \
            BRBech32.c \
-           BWBlockFilter.c \
+           BWCompactBlockFilter.c \
            BRBloomFilter.c \
            BRCrypto.c \
            BRKey.c \
@@ -79,7 +79,7 @@ BRBIP38Key.o:       BRBIP38Key.h BRKey.h BRCrypto.h BRAddress.h BRInt.h
 BRBIP39Mnemonic.o:  BRBIP39Mnemonic.h BRCrypto.h BRInt.h
 BRBase58.o:         BRBase58.h BRCrypto.h BRInt.h
 BRBech32.o:         BRBech32.h BRCrypto.h BRInt.h BRAddress.h
-BWBlockFilter.o:    BWBlockFilter.h BRCrypto.h BRAddress.h BRInt.h
+BWCompactBlockFilter.o: BWCompactBlockFilter.h BRCrypto.h BRAddress.h BRInt.h
 BRBloomFilter.o:    BRBloomFilter.h BRCrypto.h BRInt.h
 BRCrypto.o:         BRCrypto.h BRInt.h
 BRKey.o:            BRKey.h BRAddress.h BRBase58.h BRInt.h
@@ -90,6 +90,7 @@ BRPeerManager.o:    BRPeerManager.h BRPeer.h BRMerkleBlock.h BRWallet.h BRBloomF
 BRSet.o:            BRSet.h
 BRTransaction.o:    BRTransaction.h BRKey.h BRAddress.h BRInt.h
 BRWallet.o:         BRWallet.h BRTransaction.h BRAddress.h BRBIP32Sequence.h BRInt.h
-test.o:             BRCrypto.h BRBloomFilter.h BWBlockFilter.h BWBlockFilterTestVectors.h BRMerkleBlock.h BRWallet.h BRKey.h BRBIP38Key.h BRAddress.h \
+test.o:             BRCrypto.h BRBloomFilter.h BWCompactBlockFilter.h BWCompactBlockFilterTestVectors.h \
+                    BRMerkleBlock.h BRWallet.h BRKey.h BRBIP38Key.h BRAddress.h \
                     BRBase58.h BRBech32.h BRBIP39Mnemonic.h BRPeer.h BRPeerManager.h BRChainParams.h \
                     BRPaymentProtocol.h BRInt.h BRArray.h BRSet.h BRTransaction.h

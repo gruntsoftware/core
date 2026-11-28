@@ -24,8 +24,8 @@
 
 #include "BRCrypto.h"
 #include "BRBloomFilter.h"
-#include "BWBlockFilter.h"
-#include "BWBlockFilterTestVectors.h"
+#include "BWCompactBlockFilter.h"
+#include "BWCompactBlockFilterTestVectors.h"
 #include "BRMerkleBlock.h"
 #include "BRWallet.h"
 #include "BRKey.h"
@@ -2413,10 +2413,10 @@ bad:
     return SIZE_MAX;
 }
 
-int BWBlockFilterTests()
+int BWCompactBlockFilterTests()
 {
     int r = 1;
-    size_t vectorCount = sizeof(BWBlockFilterTestVectors)/sizeof(*BWBlockFilterTestVectors);
+    size_t vectorCount = sizeof(BWCompactBlockFilterTestVectors)/sizeof(*BWCompactBlockFilterTestVectors);
 
     // SipHash-2-4 reference vector from the paper: key 00..0f, message 00..0e
     uint8_t sipKey[16], sipMsg[15];
@@ -2427,19 +2427,20 @@ int BWBlockFilterTests()
         r = 0, fprintf(stderr, "***FAILED*** %s: BWSipHash24() test\n", __func__);
 
     for (size_t v = 0; v < vectorCount; v++) {
-        UInt256 blockHash = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].blockHash)),
-                prevHeader = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].prevHeader)),
-                header = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].header));
-        const char *ps = BWBlockFilterTestVectors[v].prevScripts;
+        UInt256 blockHash = UInt256Reverse(uint256(BWCompactBlockFilterTestVectors[v].blockHash)),
+                prevHeader = UInt256Reverse(uint256(BWCompactBlockFilterTestVectors[v].prevHeader)),
+                header = UInt256Reverse(uint256(BWCompactBlockFilterTestVectors[v].header));
+        const char *ps = BWCompactBlockFilterTestVectors[v].prevScripts;
         uint8_t *block = NULL, *expected = NULL, *built = NULL, **prev = NULL;
         size_t blockLen, expectedLen, builtLen, outCount, prevCount = 0, *outLens = NULL, *prevLens = NULL;
         const uint8_t **outScripts = NULL;
-        unsigned height = BWBlockFilterTestVectors[v].height;
+        unsigned height = BWCompactBlockFilterTestVectors[v].height;
 
-        blockLen = _testHexDecode(BWBlockFilterTestVectors[v].block, strlen(BWBlockFilterTestVectors[v].block),
-                                  &block);
-        expectedLen = _testHexDecode(BWBlockFilterTestVectors[v].filter, strlen(BWBlockFilterTestVectors[v].filter),
-                                     &expected);
+        const char *blockHex = BWCompactBlockFilterTestVectors[v].block,
+                   *filterHex = BWCompactBlockFilterTestVectors[v].filter;
+
+        blockLen = _testHexDecode(blockHex, strlen(blockHex), &block);
+        expectedLen = _testHexDecode(filterHex, strlen(filterHex), &expected);
         if (blockLen == SIZE_MAX || expectedLen == SIZE_MAX) {
             r = 0, fprintf(stderr, "***FAILED*** %s: vector %u hex decode\n", __func__, height);
             continue;
@@ -2476,19 +2477,21 @@ int BWBlockFilterTests()
         for (size_t i = 0; i < outCount; i++) items[i] = outScripts[i], itemLens[i] = outLens[i];
         for (size_t i = 0; i < prevCount; i++) items[outCount + i] = prev[i], itemLens[outCount + i] = prevLens[i];
 
-        builtLen = BWBlockFilterBuild(NULL, 0, blockHash, items, itemLens, itemCount);
+        builtLen = BWCompactBlockFilterBuild(NULL, 0, blockHash, items, itemLens, itemCount);
         built = malloc(builtLen);
-        builtLen = BWBlockFilterBuild(built, builtLen, blockHash, items, itemLens, itemCount);
+        builtLen = BWCompactBlockFilterBuild(built, builtLen, blockHash, items, itemLens, itemCount);
 
         if (builtLen != expectedLen || memcmp(built, expected, expectedLen) != 0)
-            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterBuild()\n", __func__, height);
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWCompactBlockFilterBuild()\n", __func__, height);
 
-        if (! UInt256Eq(BWBlockFilterHeader(BWBlockFilterHash(expected, expectedLen), prevHeader), header))
-            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterHeader()\n", __func__, height);
+        UInt256 filterHash = BWCompactBlockFilterHash(expected, expectedLen);
+
+        if (! UInt256Eq(BWCompactBlockFilterHeader(filterHash, prevHeader), header))
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWCompactBlockFilterHeader()\n", __func__, height);
 
         for (size_t i = 0; i < itemCount; i++) { // every non-empty item must match on its own
             if (itemLens[i] == 0) continue;
-            if (BWBlockFilterMatchAny(expected, expectedLen, blockHash, &items[i], &itemLens[i], 1) != 1)
+            if (BWCompactBlockFilterMatchAny(expected, expectedLen, blockHash, &items[i], &itemLens[i], 1) != 1)
                 r = 0, fprintf(stderr, "***FAILED*** %s: vector %u item %zu doesn't match\n", __func__, height, i);
         }
 
@@ -2498,11 +2501,11 @@ int BWBlockFilterTests()
         size_t otherLen = sizeof(other);
 
         memset(&other[3], 0xff, 20), other[23] = 0x88, other[24] = 0xac;
-        if (BWBlockFilterMatchAny(expected, expectedLen, blockHash, &otherItem, &otherLen, 1) != 0)
+        if (BWCompactBlockFilterMatchAny(expected, expectedLen, blockHash, &otherItem, &otherLen, 1) != 0)
             r = 0, fprintf(stderr, "***FAILED*** %s: vector %u false match\n", __func__, height);
 
-        if (BWBlockFilterElementCount(expected, expectedLen) > itemCount)
-            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterElementCount()\n", __func__, height);
+        if (BWCompactBlockFilterElementCount(expected, expectedLen) > itemCount)
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWCompactBlockFilterElementCount()\n", __func__, height);
 
         for (size_t i = 0; i < prevCount; i++) free(prev[i]);
         free(prev), free(prevLens), free(items), free(itemLens), free(built);
@@ -2514,9 +2517,9 @@ int BWBlockFilterTests()
     const uint8_t *item = truncated;
     size_t itemLen = 1;
 
-    if (BWBlockFilterMatchAny(truncated, sizeof(truncated), UINT256_ZERO, &item, &itemLen, 1) != -1)
+    if (BWCompactBlockFilterMatchAny(truncated, sizeof(truncated), UINT256_ZERO, &item, &itemLen, 1) != -1)
         r = 0, fprintf(stderr, "***FAILED*** %s: truncated filter not rejected\n", __func__);
-    if (BWBlockFilterMatchAny(NULL, 0, UINT256_ZERO, &item, &itemLen, 1) != -1)
+    if (BWCompactBlockFilterMatchAny(NULL, 0, UINT256_ZERO, &item, &itemLen, 1) != -1)
         r = 0, fprintf(stderr, "***FAILED*** %s: empty filter buffer not rejected\n", __func__);
 
     return r;
@@ -2992,8 +2995,8 @@ int BRRunTests()
     printf("%s\n", (BRBloomFilterTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRMerkleBlockTests...               ");
     printf("%s\n", (BRMerkleBlockTests()) ? "success" : (fail++, "***FAIL***"));
-    printf("BWBlockFilterTests...               ");
-    printf("%s\n", (BWBlockFilterTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWCompactBlockFilterTests...        ");
+    printf("%s\n", (BWCompactBlockFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
     printf("BRPeerManagerTests...               ");
     printf("%s\n", (BRPeerManagerTests()) ? "success" : (fail++, "***FAIL***"));

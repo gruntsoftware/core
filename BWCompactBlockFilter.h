@@ -1,5 +1,5 @@
 //
-//  BWBlockFilter.h
+//  BWCompactBlockFilter.h
 //
 //  Copyright (c) 2026 Grunt Software
 //
@@ -21,8 +21,8 @@
 //  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 //  THE SOFTWARE.
 
-#ifndef BWBlockFilter_h
-#define BWBlockFilter_h
+#ifndef BWCompactBlockFilter_h
+#define BWCompactBlockFilter_h
 
 #include "BRInt.h"
 #include <stddef.h>
@@ -38,31 +38,31 @@ extern "C" {
 // and scripts starting with OP_RETURN) and the scripts of the outputs spent by the block's inputs, excluding the
 // coinbase input.
 
-#define BW_BLOCK_FILTER_BASIC 0x00   // filter type byte used in getcfilters/getcfheaders/getcfcheckpt
-#define BW_BLOCK_FILTER_P     19     // Golomb-Rice parameter for basic filters
-#define BW_BLOCK_FILTER_M     784931 // inverse false-positive rate for basic filters
+#define BW_COMPACT_BLOCK_FILTER_BASIC 0x00   // filter type byte used in getcfilters/getcfheaders/getcfcheckpt
+#define BW_COMPACT_BLOCK_FILTER_P     19     // Golomb-Rice parameter for basic filters
+#define BW_COMPACT_BLOCK_FILTER_M     784931 // inverse false-positive rate for basic filters
 
 // returns 1 if any of the given items is in the filter for the block with blockHash, 0 if none are, or -1 if the
 // filter is malformed. empty items are ignored. a match can be a false positive, about 1 in 784931 per item
-int BWBlockFilterMatchAny(const uint8_t *filter, size_t filterLen, UInt256 blockHash,
-                          const uint8_t *const items[], const size_t itemLens[], size_t itemsCount);
+int BWCompactBlockFilterMatchAny(const uint8_t *filter, size_t filterLen, UInt256 blockHash,
+                                 const uint8_t *const items[], const size_t itemLens[], size_t itemsCount);
 
 // builds a filter from the given items for the block with blockHash; duplicate and empty items are dropped
 // returns number of bytes written to buf, or total bufLen needed if buf is NULL
-size_t BWBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
-                          const uint8_t *const items[], const size_t itemLens[], size_t itemsCount);
+size_t BWCompactBlockFilterBuild(uint8_t *buf, size_t bufLen, UInt256 blockHash,
+                                 const uint8_t *const items[], const size_t itemLens[], size_t itemsCount);
 
 // number of elements in the filter, or 0 if the filter is empty or malformed
-uint64_t BWBlockFilterElementCount(const uint8_t *filter, size_t filterLen);
+uint64_t BWCompactBlockFilterElementCount(const uint8_t *filter, size_t filterLen);
 
 // double-sha256 of the serialized filter, as committed to by the filter header chain
-UInt256 BWBlockFilterHash(const uint8_t *filter, size_t filterLen);
+UInt256 BWCompactBlockFilterHash(const uint8_t *filter, size_t filterLen);
 
 // filter header: double-sha256(filterHash || prevHeader); prevHeader is UINT256_ZERO for the genesis block
-UInt256 BWBlockFilterHeader(UInt256 filterHash, UInt256 prevHeader);
+UInt256 BWCompactBlockFilterHeader(UInt256 filterHash, UInt256 prevHeader);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif // BWBlockFilter_h
+#endif // BWCompactBlockFilter_h
