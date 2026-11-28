@@ -5,6 +5,7 @@ module BRCore [system] [extern_c] {
     header "BRArray.h"
     header "BRSet.h"
     header "BRBloomFilter.h"
+    header "BWCompactBlockFilter.h"
     header "BRMerkleBlock.h"
     header "BRPeer.h"
     header "BRCrypto.h"

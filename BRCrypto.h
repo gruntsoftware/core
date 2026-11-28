@@ -66,6 +66,9 @@ void BRMD5(void *md16, const void *data, size_t len);
 // murmurHash3 (x86_32): https://code.google.com/p/smhasher/ - for non cryptographic use only
 uint32_t BRMurmur3_32(const void *data, size_t len, uint32_t seed);
 
+// SipHash-2-4: https://131002.net/siphash/siphash.pdf - keyed 64-bit hash, used by BIP158 compact block filters
+uint64_t BWSipHash24(const void *key16, const void *data, size_t len);
+
 void BRHMAC(void *mac, void (*hash)(void *, const void *, size_t), size_t hashLen, const void *key, size_t keyLen,
             const void *data, size_t dataLen);
 
