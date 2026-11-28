@@ -26,6 +26,8 @@
 #include "BRBloomFilter.h"
 #include "BWCompactBlockFilter.h"
 #include "BWCompactBlockFilterTestVectors.h"
+#include "BWFullBlock.h"
+#include "BWPeerCompactFilterTestVectors.h"
 #include "BRMerkleBlock.h"
 #include "BRWallet.h"
 #include "BRKey.h"
@@ -2568,6 +2570,253 @@ int BWCompactBlockFilterTests()
     return r;
 }
 
+// bitcoin merkle root of hashes, duplicating the last hash of odd levels
+static UInt256 _testMerkleRoot(const UInt256 hashes[], size_t count)
+{
+    UInt256 level[count ? count : 1];
+    uint8_t pair[64];
+
+    memcpy(level, hashes, count*sizeof(*hashes));
+
+    while (count > 1) {
+        size_t n = 0;
+
+        for (size_t i = 0; i < count; i += 2) {
+            UInt256Set(pair, level[i]);
+            UInt256Set(&pair[32], level[(i + 1 < count) ? i + 1 : i]);
+            BRSHA256_2(&level[n++], pair, sizeof(pair));
+        }
+
+        count = n;
+    }
+
+    return level[0];
+}
+
+// builds a block from an 80 byte header (with its merkle root replaced) and raw transactions
+static size_t _testBuildBlock(uint8_t *buf, const uint8_t *header, UInt256 merkleRoot, const uint8_t *txs[],
+                              const size_t txLens[], size_t txCount)
+{
+    size_t off = 80;
+
+    memcpy(buf, header, 80);
+    UInt256Set(&buf[36], merkleRoot);
+    off += BRVarIntSet(&buf[off], 9, txCount);
+
+    for (size_t i = 0; i < txCount; i++) {
+        memcpy(&buf[off], txs[i], txLens[i]);
+        off += txLens[i];
+    }
+
+    return off;
+}
+
+int BWFullBlockTests()
+{
+    int r = 1;
+    uint8_t *raw = NULL;
+    size_t rawLen = _testHexDecode(BWTestBlockHex, strlen(BWTestBlockHex), &raw);
+    BWFullBlock *block = (rawLen != SIZE_MAX) ? BWFullBlockParse(raw, rawLen) : NULL;
+    UInt256 blockHash = UInt256Reverse(uint256(BW_TEST_BLOCK_HASH));
+
+    if (! block) {
+        fprintf(stderr, "***FAILED*** %s: BWFullBlockParse() of mainnet block %d\n", __func__, BW_TEST_BLOCK_HEIGHT);
+        free(raw);
+        return 0;
+    }
+
+    if (block->txCount != BW_TEST_BLOCK_TX_COUNT)
+        r = 0, fprintf(stderr, "***FAILED*** %s: tx count %zu\n", __func__, block->txCount);
+    if (! UInt256Eq(block->header->blockHash, blockHash))
+        r = 0, fprintf(stderr, "***FAILED*** %s: block hash\n", __func__);
+    if (! BRMerkleBlockIsValid(block->header, (uint32_t)time(NULL)))
+        r = 0, fprintf(stderr, "***FAILED*** %s: header proof-of-work\n", __func__);
+
+    for (size_t i = 0; i < block->txCount; i++) {
+        BRTransaction *tx = BWFullBlockTransaction(block, i);
+        size_t scriptCount = BWFullBlockOutputScripts(block, i, NULL, NULL, 0);
+        const uint8_t *scripts[scriptCount ? scriptCount : 1];
+        size_t scriptLens[scriptCount ? scriptCount : 1];
+
+        if (! tx || ! UInt256Eq(tx->txHash, block->txHashes[i])) {
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWFullBlockTransaction(%zu)\n", __func__, i);
+            if (tx) BRTransactionFree(tx);
+            continue;
+        }
+
+        // the parsed transaction serializes back to the exact bytes in the block
+        uint8_t ser[BRTransactionSerialize(tx, NULL, 0)];
+        size_t serLen = BRTransactionSerialize(tx, ser, sizeof(ser));
+
+        if (serLen != block->txLens[i] || memcmp(ser, &block->data[block->txOffsets[i]], serLen) != 0)
+            r = 0, fprintf(stderr, "***FAILED*** %s: tx %zu doesn't serialize back to the block bytes\n", __func__, i);
+
+        if (BWFullBlockOutputScripts(block, i, scripts, scriptLens, scriptCount) != tx->outCount ||
+            scriptCount != tx->outCount)
+            r = 0, fprintf(stderr, "***FAILED*** %s: tx %zu output script count\n", __func__, i);
+
+        for (size_t j = 0; j < scriptCount && j < tx->outCount; j++) {
+            if (scriptLens[j] != tx->outputs[j].scriptLen ||
+                memcmp(scripts[j], tx->outputs[j].script, scriptLens[j]) != 0)
+                r = 0, fprintf(stderr, "***FAILED*** %s: tx %zu output %zu script\n", __func__, i, j);
+        }
+
+        BRTransactionFree(tx);
+    }
+
+    // coinbase input: previous hash is zero, which BRTransactionAddInput() doesn't allow
+    BRTransaction *coinbase = BWFullBlockTransaction(block, 0);
+
+    if (! coinbase || coinbase->inCount != 1 || ! UInt256IsZero(coinbase->inputs[0].txHash))
+        r = 0, fprintf(stderr, "***FAILED*** %s: coinbase\n", __func__);
+    if (coinbase) BRTransactionFree(coinbase);
+    if (BWFullBlockTransaction(block, block->txCount) != NULL)
+        r = 0, fprintf(stderr, "***FAILED*** %s: out of range index\n", __func__);
+
+    // malformed blocks
+    uint8_t *bad = malloc(rawLen + 1);
+
+    memcpy(bad, raw, rawLen);
+    bad[rawLen] = 0;
+    if (BWFullBlockParse(bad, rawLen + 1)) r = 0, fprintf(stderr, "***FAILED*** %s: trailing data\n", __func__);
+    if (BWFullBlockParse(bad, rawLen - 1)) r = 0, fprintf(stderr, "***FAILED*** %s: truncated\n", __func__);
+    if (BWFullBlockParse(bad, 80)) r = 0, fprintf(stderr, "***FAILED*** %s: header only\n", __func__);
+    bad[block->txOffsets[1] + 10] ^= 0x01; // change a byte of the second transaction's input
+    if (BWFullBlockParse(bad, rawLen)) r = 0, fprintf(stderr, "***FAILED*** %s: modified tx\n", __func__);
+    free(bad);
+
+    // CVE-2012-2459: [t0, t1, t2] and [t0, t1, t2, t2] have the same merkle root, only the first is accepted
+    const uint8_t *txs[4] = { &raw[block->txOffsets[0]], &raw[block->txOffsets[1]], &raw[block->txOffsets[2]],
+                              &raw[block->txOffsets[2]] };
+    size_t txLens[4] = { block->txLens[0], block->txLens[1], block->txLens[2], block->txLens[2] };
+    UInt256 root = _testMerkleRoot(block->txHashes, 3);
+    uint8_t *small = malloc(80 + 9 + txLens[0] + txLens[1] + 2*txLens[2]);
+    size_t smallLen = _testBuildBlock(small, raw, root, txs, txLens, 3);
+    BWFullBlock *b = BWFullBlockParse(small, smallLen);
+
+    if (! b || b->txCount != 3) r = 0, fprintf(stderr, "***FAILED*** %s: 3 tx block\n", __func__);
+    if (b) BWFullBlockFree(b);
+    smallLen = _testBuildBlock(small, raw, root, txs, txLens, 4);
+    b = BWFullBlockParse(small, smallLen);
+    if (b) r = 0, fprintf(stderr, "***FAILED*** %s: duplicated tx block accepted\n", __func__), BWFullBlockFree(b);
+    free(small);
+
+    BWFullBlockFree(block);
+    free(raw);
+    return r;
+}
+
+void BRPeerAcceptMessageTest(BRPeer *peer, const uint8_t *msg, size_t len, const char *type);
+
+static struct {
+    int cfilters, cfheaders, cfcheckpts, blocks;
+    UInt256 hash, prevHeader, firstHeader;
+    uint8_t filter[0x1000];
+    size_t filterLen, count;
+    BWFullBlock *block;
+} _testCf;
+
+static void _testRelayedCfcheckpt(void *info, UInt256 stopHash, const UInt256 filterHeaders[], size_t count)
+{
+    _testCf.cfcheckpts++, _testCf.hash = stopHash, _testCf.count = count;
+    _testCf.firstHeader = (count > 0) ? filterHeaders[0] : UINT256_ZERO;
+}
+
+static void _testRelayedCfheaders(void *info, UInt256 stopHash, UInt256 prevFilterHeader,
+                                  const UInt256 filterHashes[], size_t count)
+{
+    _testCf.cfheaders++, _testCf.hash = stopHash, _testCf.prevHeader = prevFilterHeader, _testCf.count = count;
+}
+
+static void _testRelayedCfilter(void *info, UInt256 blockHash, const uint8_t *filter, size_t filterLen)
+{
+    _testCf.cfilters++, _testCf.hash = blockHash;
+    _testCf.filterLen = (filterLen <= sizeof(_testCf.filter)) ? filterLen : 0;
+    memcpy(_testCf.filter, filter, _testCf.filterLen);
+}
+
+static void _testRelayedFullBlock(void *info, BWFullBlock *block)
+{
+    _testCf.blocks++;
+    if (_testCf.block) BWFullBlockFree(_testCf.block);
+    _testCf.block = block;
+}
+
+int BWPeerCompactFilterTests()
+{
+    int r = 1;
+    BRPeer *p = BRPeerNew(BR_CHAIN_PARAMS.magicNumber);
+    uint8_t *cfilter, *cfheaders, *cfcheckpt, *block;
+    size_t cfilterLen = _testHexDecode(BWTestCfilterHex, strlen(BWTestCfilterHex), &cfilter),
+           cfheadersLen = _testHexDecode(BWTestCfheadersHex, strlen(BWTestCfheadersHex), &cfheaders),
+           cfcheckptLen = _testHexDecode(BWTestCfcheckptHex, strlen(BWTestCfcheckptHex), &cfcheckpt),
+           blockLen = _testHexDecode(BWTestBlockHex, strlen(BWTestBlockHex), &block);
+    UInt256 blockHash = UInt256Reverse(uint256(BW_TEST_BLOCK_HASH));
+
+    memset(&_testCf, 0, sizeof(_testCf));
+    BRPeerSetCallbacks(p, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    BWPeerSetCompactFilterCallbacks(p, _testRelayedCfcheckpt, _testRelayedCfheaders, _testRelayedCfilter,
+                                    _testRelayedFullBlock);
+
+    // rejected without compact filter mode
+    BRPeerAcceptMessageTest(p, cfilter, cfilterLen, BW_MSG_CFILTER);
+    BRPeerAcceptMessageTest(p, block, blockLen, MSG_BLOCK);
+    if (_testCf.cfilters || _testCf.blocks)
+        r = 0, fprintf(stderr, "***FAILED*** %s: accepted without compact filter mode\n", __func__);
+
+    BWPeerSetCompactFilterMode(p, 1);
+    if (! BWPeerCompactFilterMode(p)) r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerCompactFilterMode()\n", __func__);
+
+    BRPeerAcceptMessageTest(p, cfilter, cfilterLen, BW_MSG_CFILTER);
+    if (_testCf.cfilters != 1 || ! UInt256Eq(_testCf.hash, blockHash) || _testCf.filterLen == 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: cfilter\n", __func__);
+
+    BRPeerAcceptMessageTest(p, block, blockLen, MSG_BLOCK);
+    if (_testCf.blocks != 1 || ! _testCf.block || _testCf.block->txCount != BW_TEST_BLOCK_TX_COUNT)
+        r = 0, fprintf(stderr, "***FAILED*** %s: block\n", __func__);
+
+    // every output script in the block, except OP_RETURN outputs, matches the node's filter for it
+    for (size_t i = 0; _testCf.block && i < _testCf.block->txCount; i++) {
+        size_t n = BWFullBlockOutputScripts(_testCf.block, i, NULL, NULL, 0);
+        const uint8_t *scripts[n ? n : 1];
+        size_t lens[n ? n : 1];
+
+        n = BWFullBlockOutputScripts(_testCf.block, i, scripts, lens, n);
+
+        for (size_t j = 0; j < n; j++) {
+            if (lens[j] == 0 || scripts[j][0] == 0x6a) continue;
+            if (BWCompactBlockFilterMatchAny(_testCf.filter, _testCf.filterLen, blockHash, &scripts[j], &lens[j], 1)
+                != 1)
+                r = 0, fprintf(stderr, "***FAILED*** %s: tx %zu output %zu not in filter\n", __func__, i, j);
+        }
+    }
+
+    BRPeerAcceptMessageTest(p, cfheaders, cfheadersLen, BW_MSG_CFHEADERS);
+    if (_testCf.cfheaders != 1 || _testCf.count != BW_TEST_CFHEADERS_COUNT || UInt256IsZero(_testCf.prevHeader))
+        r = 0, fprintf(stderr, "***FAILED*** %s: cfheaders\n", __func__);
+
+    BRPeerAcceptMessageTest(p, cfcheckpt, cfcheckptLen, BW_MSG_CFCHECKPT);
+    if (_testCf.cfcheckpts != 1 || _testCf.count != 3 ||
+        ! UInt256Eq(_testCf.hash, UInt256Reverse(uint256(BW_TEST_CFCHECKPT_STOP_HASH))) ||
+        ! UInt256Eq(_testCf.firstHeader, UInt256Reverse(uint256(BW_TEST_CFCHECKPT_FIRST_HEADER))))
+        r = 0, fprintf(stderr, "***FAILED*** %s: cfcheckpt\n", __func__);
+
+    // malformed messages aren't passed on
+    BRPeerAcceptMessageTest(p, cfilter, cfilterLen - 1, BW_MSG_CFILTER);
+    BRPeerAcceptMessageTest(p, cfheaders, cfheadersLen - 1, BW_MSG_CFHEADERS);
+    BRPeerAcceptMessageTest(p, cfcheckpt, 20, BW_MSG_CFCHECKPT);
+    BRPeerAcceptMessageTest(p, block, blockLen - 1, MSG_BLOCK);
+    cfilter[0] = 0x01; // unrequested filter type
+    BRPeerAcceptMessageTest(p, cfilter, cfilterLen, BW_MSG_CFILTER);
+    if (_testCf.cfilters != 1 || _testCf.cfheaders != 1 || _testCf.cfcheckpts != 1 || _testCf.blocks != 1)
+        r = 0, fprintf(stderr, "***FAILED*** %s: malformed message accepted\n", __func__);
+
+    if (_testCf.block) BWFullBlockFree(_testCf.block);
+    free(cfilter), free(cfheaders), free(cfcheckpt), free(block);
+    BRPeerFree(p);
+    return r;
+}
+
 int BRPeerManagerTests()
 {
     int r = 1;
@@ -2974,8 +3223,6 @@ int BRPaymentProtocolTests()
     return r;
 }
 
-void BRPeerAcceptMessageTest(BRPeer *peer, const uint8_t *msg, size_t len, const char *type);
-
 int BRPeerTests()
 {
     int r = 1;
@@ -3042,6 +3289,10 @@ int BRRunTests()
     printf("%s\n", (BRMerkleBlockTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWCompactBlockFilterTests...        ");
     printf("%s\n", (BWCompactBlockFilterTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWFullBlockTests...                 ");
+    printf("%s\n", (BWFullBlockTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWPeerCompactFilterTests...         ");
+    printf("%s\n", (BWPeerCompactFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
     printf("BRPeerManagerTests...               ");
     printf("%s\n", (BRPeerManagerTests()) ? "success" : (fail++, "***FAIL***"));
