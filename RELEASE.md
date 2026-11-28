@@ -2,6 +2,89 @@
 
 All notable changes to `gruntsoftware/core` are documented in this file, newest first.
 
+## v10.5.0
+
+**Branch:** `release/v10.5.0` &middot; **Merged from:** `main` (PRs [#27](https://github.com/gruntsoftware/core/pull/27), [#28](https://github.com/gruntsoftware/core/pull/28), [#29](https://github.com/gruntsoftware/core/pull/29))
+
+Fixes a peer-thread crash on teardown, makes a publish report success only once the network relays the tx back,
+and reworks peer discovery around a new API-supplied peer list with a refreshed set of hardcoded backup peers.
+
+### Added
+
+- **`BRPeerManagerSetApiPeers()`** ([#29](https://github.com/gruntsoftware/core/pull/29)). Core makes no HTTP
+  requests, so the app fetches `https://api.grunt.ltd/v1/litecoin/nodes` and passes the nodes in, with each
+  node's `flags` as `BRPeer.services`. Returns the number of peers accepted.
+  - Peers without both `SERVICES_NODE_NETWORK` and `SERVICES_NODE_BLOOM` are ignored. A port of 0 means the
+    standard port.
+  - API peers are tried first, for up to 6 of the 8 connections. The other 2 are reserved for hardcoded, saved
+    or gossiped peers, so the API never picks every peer. API peers take the reserved connections only when no
+    other candidates are left.
+  - With no API peers, or once they've failed, all 8 connections come from the other peers. API peers are
+    dropped for the current attempt after 8 connect failures in a row while not connected, ahead of
+    `MAX_CONNECT_FAILURES` (20).
+  - Failed API peers become eligible again when a new list is set, or when the peer list is cleared after a
+    failed sync or a fixed peer change.
+  - Ignored while a fixed peer is set (`BRPeerManagerSetFixedPeer()`).
+- **`BRPeerIsWaitingForNetwork()`** ([#27](https://github.com/gruntsoftware/core/pull/27)): true when
+  `BRPeerConnect()` deferred connecting until the network is reachable, so no peer thread is running yet.
+
+### Fixed
+
+- **Crash on disconnect/teardown with peers mid-handshake** ([#27](https://github.com/gruntsoftware/core/pull/27),
+  Crashlytics `a82fa4956025d87609f0f8ba2e87a11d`, SIGSEGV at `0xfffffffc` on a native peer thread).
+  `BRPeerManagerDisconnect()` decremented `peerThreadCount` for every `BRPeerStatusConnecting` peer, including
+  peers whose thread was running and would decrement again in `_peerThreadCleanup()`. The wait loop could exit
+  with a live peer thread and `BRPeerManagerFree()` freed memory out from under it. The count is now released
+  only for peers that never spawned a thread.
+- **A publish rejected by the network was reported as sent** ([#28](https://github.com/gruntsoftware/core/pull/28)).
+  `BRPeerManagerPublishTx()` called back with success as soon as a peer sent `getdata`, before that peer
+  validated the tx. A tx rejected for `missing-inputs` (stale UTXO set) stayed pending forever and its change
+  was spent by the next send. Found on iOS.
+  - With 2+ connected peers, success now comes when the tx relays back through the network to the
+    `downloadPeer`. With a single peer (trusted node) `getdata` still counts as success.
+  - The requesting peer no longer counts as a relay, so `_requestUnrelayedTxGetdataDone()` removes a tx nobody
+    relayed.
+  - After a successful publish, the publish timeout is cancelled on every peer the tx was sent to.
+  - On publish timeout, a tx the wallet owns is removed from the wallet when no peer relayed it (`txDeleted`
+    fires, recommending a rescan when its inputs are confirmed) and is no longer freed twice.
+- **A connect timeout cancelled pending publishes** ([#28](https://github.com/gruntsoftware/core/pull/28)).
+  `_peerDisconnected` treated any `ETIMEDOUT` as a publish timeout, including a TCP connect timeout on a peer
+  that never finished its handshake. With the up-to-20s relay-back window, that could cancel a send the network
+  had accepted and remove it from the wallet. The timeout now counts only for peers that completed the handshake.
+- **Hardcoded peers were never tried behind a long saved peer list** ([#29](https://github.com/gruntsoftware/core/pull/29)).
+  They were appended past the 175 candidates `BRPeerManagerConnect()` considers, or skipped without an API list.
+  They're now always added, at the front.
+- **Rejected peers were picked again** ([#29](https://github.com/gruntsoftware/core/pull/29)). A peer rejected
+  after connecting (no bloom, not synced, etc.) is now removed from the peer list.
+- **Out-of-bounds stack read in peer logging** ([#29](https://github.com/gruntsoftware/core/pull/29)).
+  `peer_log(&BR_PEER_NONE, ...)` passed a plain `BRPeer` to `BRPeerHost()`, which casts it to the larger
+  `BRPeerContext`. Those calls now use `manager_log()`. Caught by ASan on the discovery path.
+
+### Changed
+
+- **Hardcoded backup peers refreshed** ([#29](https://github.com/gruntsoftware/core/pull/29)). Only 16 of the
+  previous 108 still worked as SPV peers (86 refused connections, 4 dropped the handshake, 2 lacked bloom
+  support). Replaced with 26 IPv4 nodes on port 9333 from a mainnet crawl on 2026-11-22: `NODE_NETWORK|NODE_BLOOM`
+  nodes that returned a merkleblock for a loaded bloom filter in at least two of three repeat runs.
+
+### Behaviour changes for apps
+
+- A successful publish now completes after the tx relays back, typically a few seconds after sending.
+- A rejected tx now fails with `ETIMEDOUT` after `PROTOCOL_TIMEOUT` (20s). When it times out, the peers it was
+  sent to (up to 7) are disconnected. This adds to `connectFailureCount`, which resets on the next successful
+  connect and stays under `MAX_CONNECT_FAILURES`.
+- Apps get no API peers until they call `BRPeerManagerSetApiPeers()`; until then discovery uses the refreshed
+  hardcoded, saved and DNS-seeded peers.
+
+### Testing
+
+- `make test` passes on mainnet, including new `BRPeerManagerTests` for `BRPeerManagerSetApiPeers()` (flag
+  filtering, duplicates, default port, list replacement, 175-peer cap). Also passes under ASan on macOS.
+- Peer selection and fallback were exercised by a local harness against mainnet under ASan (live, timing-out,
+  refusing and absent API lists, plus fixed peer mode); all runs connected within about 1s. That harness is not
+  in the repo.
+- The test suite does not cover publishing or the teardown race.
+
 ## v10.4.1
 
 **Branch:** `release/v10.4.1` &middot; **Merged from:** `main` (PR [#25](https://github.com/gruntsoftware/core/pull/25))
