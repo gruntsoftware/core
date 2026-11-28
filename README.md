@@ -94,6 +94,22 @@ For the full, up-to-date changelog see [GitHub Releases](https://github.com/grun
 
 ---
 
+### **v10.5.0**  [PR [#27](https://github.com/gruntsoftware/core/pull/27)/[#28](https://github.com/gruntsoftware/core/pull/28)/[#29](https://github.com/gruntsoftware/core/pull/29)]
+---
+#### ✨ API Peers
+- **New `BRPeerManagerSetApiPeers()`** — apps pass in nodes from `https://api.grunt.ltd/v1/litecoin/nodes`. They're tried first for up to 6 of the 8 connections, with 2 reserved for hardcoded, saved or gossiped peers. Other peers take over when the API list is too short or fails.
+- **Hardcoded backup peers refreshed** — only 16 of the previous 108 still worked as SPV peers. Replaced with 26 bloom-capable nodes from a mainnet crawl on 2026-11-22, now always added at the front of the peer list.
+
+#### 🐛 Fixes
+- **Crash on teardown with peers mid-handshake** (Crashlytics `a82fa4956025d87609f0f8ba2e87a11d`) — `peerThreadCount` was decremented twice, letting `BRPeerManagerFree()` free memory under a live peer thread.
+- **Rejected sends reported as sent** — a publish now succeeds once the tx relays back through the network (with 2+ peers), and a rejected tx fails with `ETIMEDOUT` after 20s and is removed from the wallet.
+- **Connect timeouts cancelled pending sends** — only peers that completed the handshake now count toward a publish timeout.
+- Rejected peers are dropped from the peer list, and an out-of-bounds stack read in peer logging is fixed.
+
+**Full Changelog**: https://github.com/gruntsoftware/core/compare/v10.4.1...v10.5.0
+
+---
+
 ### **v10.4.1**  [PR [#25](https://github.com/gruntsoftware/core/pull/25)]
 ---
 #### 🐛 Trusted-Node Sync Fix
