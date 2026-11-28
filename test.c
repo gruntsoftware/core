@@ -24,6 +24,8 @@
 
 #include "BRCrypto.h"
 #include "BRBloomFilter.h"
+#include "BWBlockFilter.h"
+#include "BWBlockFilterTestVectors.h"
 #include "BRMerkleBlock.h"
 #include "BRWallet.h"
 #include "BRKey.h"
@@ -2318,6 +2320,208 @@ int BRMerkleBlockTests()
     return r;
 }
 
+// decodes a hex string into a newly allocated buffer, returns its length, or SIZE_MAX if the hex is invalid
+static size_t _testHexDecode(const char *hex, size_t hexLen, uint8_t **out)
+{
+    size_t len = hexLen/2;
+    uint8_t *buf = malloc(len ? len : 1);
+
+    if (! buf || hexLen % 2) { free(buf); return SIZE_MAX; }
+
+    for (size_t i = 0; i < len; i++) {
+        int hi = _hexu(hex[i*2]), lo = _hexu(hex[i*2 + 1]);
+
+        if (hi > 0x0f || lo > 0x0f) { free(buf); return SIZE_MAX; }
+        buf[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    *out = buf;
+    return len;
+}
+
+// collects the output scripts of a raw block that go into a BIP158 basic filter (non-empty, not OP_RETURN),
+// handling segwit serialization. scripts point into block. returns the number of scripts, or SIZE_MAX if malformed
+static size_t _testBlockOutputScripts(const uint8_t *block, size_t blockLen, const uint8_t ***scripts, size_t **lens)
+{
+    size_t off = 80, len = 0, txCount, count = 0, cap = 16;
+    const uint8_t **s = malloc(cap*sizeof(*s));
+    size_t *l = malloc(cap*sizeof(*l));
+
+#define _NEED(n) do { if (off + (n) > blockLen) goto bad; } while (0)
+#define _VARINT(v) do { (v) = (size_t)BRVarInt(&block[off], blockLen - off, &len); if (len == 0) goto bad; off += len;\
+                      } while (0)
+    _NEED(0);
+    _VARINT(txCount);
+
+    for (size_t t = 0; t < txCount; t++) {
+        size_t inCount, outCount, sLen;
+        int segwit = 0;
+
+        _NEED(5);
+        off += 4; // version
+        if (block[off] == 0x00 && off + 1 < blockLen && block[off + 1] == 0x01) segwit = 1, off += 2;
+        _VARINT(inCount);
+
+        for (size_t i = 0; i < inCount; i++) {
+            _NEED(36);
+            off += 36;
+            _VARINT(sLen);
+            _NEED(sLen + 4);
+            off += sLen + 4;
+        }
+
+        _VARINT(outCount);
+
+        for (size_t i = 0; i < outCount; i++) {
+            _NEED(8);
+            off += 8;
+            _VARINT(sLen);
+            _NEED(sLen);
+
+            if (sLen > 0 && block[off] != 0x6a) { // OP_RETURN
+                if (count == cap) cap *= 2, s = realloc(s, cap*sizeof(*s)), l = realloc(l, cap*sizeof(*l));
+                s[count] = &block[off], l[count] = sLen, count++;
+            }
+
+            off += sLen;
+        }
+
+        for (size_t i = 0; segwit && i < inCount; i++) {
+            size_t items, itemLen;
+
+            _VARINT(items);
+
+            for (size_t j = 0; j < items; j++) {
+                _VARINT(itemLen);
+                _NEED(itemLen);
+                off += itemLen;
+            }
+        }
+
+        _NEED(4);
+        off += 4; // locktime
+    }
+#undef _NEED
+#undef _VARINT
+
+    *scripts = s, *lens = l;
+    return count;
+
+bad:
+    free(s);
+    free(l);
+    return SIZE_MAX;
+}
+
+int BWBlockFilterTests()
+{
+    int r = 1;
+    size_t vectorCount = sizeof(BWBlockFilterTestVectors)/sizeof(*BWBlockFilterTestVectors);
+
+    // SipHash-2-4 reference vector from the paper: key 00..0f, message 00..0e
+    uint8_t sipKey[16], sipMsg[15];
+
+    for (int i = 0; i < 16; i++) sipKey[i] = (uint8_t)i;
+    for (int i = 0; i < 15; i++) sipMsg[i] = (uint8_t)i;
+    if (BWSipHash24(sipKey, sipMsg, sizeof(sipMsg)) != 0xa129ca6149be45e5ULL)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWSipHash24() test\n", __func__);
+
+    for (size_t v = 0; v < vectorCount; v++) {
+        UInt256 blockHash = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].blockHash)),
+                prevHeader = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].prevHeader)),
+                header = UInt256Reverse(uint256(BWBlockFilterTestVectors[v].header));
+        const char *ps = BWBlockFilterTestVectors[v].prevScripts;
+        uint8_t *block = NULL, *expected = NULL, *built = NULL, **prev = NULL;
+        size_t blockLen, expectedLen, builtLen, outCount, prevCount = 0, *outLens = NULL, *prevLens = NULL;
+        const uint8_t **outScripts = NULL;
+        unsigned height = BWBlockFilterTestVectors[v].height;
+
+        blockLen = _testHexDecode(BWBlockFilterTestVectors[v].block, strlen(BWBlockFilterTestVectors[v].block),
+                                  &block);
+        expectedLen = _testHexDecode(BWBlockFilterTestVectors[v].filter, strlen(BWBlockFilterTestVectors[v].filter),
+                                     &expected);
+        if (blockLen == SIZE_MAX || expectedLen == SIZE_MAX) {
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u hex decode\n", __func__, height);
+            continue;
+        }
+
+        outCount = _testBlockOutputScripts(block, blockLen, &outScripts, &outLens);
+        if (outCount == SIZE_MAX) {
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u block parse\n", __func__, height);
+            free(block), free(expected);
+            continue;
+        }
+
+        // previous output scripts, comma separated, empty entries are empty scripts
+        if (*ps) {
+            prevCount = 1;
+            for (const char *c = ps; *c; c++) if (*c == ',') prevCount++;
+            prev = calloc(prevCount, sizeof(*prev));
+            prevLens = calloc(prevCount, sizeof(*prevLens));
+
+            for (size_t i = 0; i < prevCount; i++) {
+                const char *end = strchr(ps, ',');
+                size_t hexLen = end ? (size_t)(end - ps) : strlen(ps);
+
+                prevLens[i] = _testHexDecode(ps, hexLen, &prev[i]);
+                if (prevLens[i] == SIZE_MAX) prevLens[i] = 0;
+                ps = end ? end + 1 : ps + hexLen;
+            }
+        }
+
+        size_t itemCount = outCount + prevCount;
+        const uint8_t **items = malloc((itemCount ? itemCount : 1)*sizeof(*items));
+        size_t *itemLens = malloc((itemCount ? itemCount : 1)*sizeof(*itemLens));
+
+        for (size_t i = 0; i < outCount; i++) items[i] = outScripts[i], itemLens[i] = outLens[i];
+        for (size_t i = 0; i < prevCount; i++) items[outCount + i] = prev[i], itemLens[outCount + i] = prevLens[i];
+
+        builtLen = BWBlockFilterBuild(NULL, 0, blockHash, items, itemLens, itemCount);
+        built = malloc(builtLen);
+        builtLen = BWBlockFilterBuild(built, builtLen, blockHash, items, itemLens, itemCount);
+
+        if (builtLen != expectedLen || memcmp(built, expected, expectedLen) != 0)
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterBuild()\n", __func__, height);
+
+        if (! UInt256Eq(BWBlockFilterHeader(BWBlockFilterHash(expected, expectedLen), prevHeader), header))
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterHeader()\n", __func__, height);
+
+        for (size_t i = 0; i < itemCount; i++) { // every non-empty item must match on its own
+            if (itemLens[i] == 0) continue;
+            if (BWBlockFilterMatchAny(expected, expectedLen, blockHash, &items[i], &itemLens[i], 1) != 1)
+                r = 0, fprintf(stderr, "***FAILED*** %s: vector %u item %zu doesn't match\n", __func__, height, i);
+        }
+
+        // a script that isn't in the block (P2PKH to an all-0xff hash) shouldn't match
+        uint8_t other[25] = { 0x76, 0xa9, 0x14 };
+        const uint8_t *otherItem = other;
+        size_t otherLen = sizeof(other);
+
+        memset(&other[3], 0xff, 20), other[23] = 0x88, other[24] = 0xac;
+        if (BWBlockFilterMatchAny(expected, expectedLen, blockHash, &otherItem, &otherLen, 1) != 0)
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u false match\n", __func__, height);
+
+        if (BWBlockFilterElementCount(expected, expectedLen) > itemCount)
+            r = 0, fprintf(stderr, "***FAILED*** %s: vector %u BWBlockFilterElementCount()\n", __func__, height);
+
+        for (size_t i = 0; i < prevCount; i++) free(prev[i]);
+        free(prev), free(prevLens), free(items), free(itemLens), free(built);
+        free(outScripts), free(outLens), free(block), free(expected);
+    }
+
+    // malformed filters
+    uint8_t truncated[] = { 0x05 }; // claims 5 elements, has no data
+    const uint8_t *item = truncated;
+    size_t itemLen = 1;
+
+    if (BWBlockFilterMatchAny(truncated, sizeof(truncated), UINT256_ZERO, &item, &itemLen, 1) != -1)
+        r = 0, fprintf(stderr, "***FAILED*** %s: truncated filter not rejected\n", __func__);
+    if (BWBlockFilterMatchAny(NULL, 0, UINT256_ZERO, &item, &itemLen, 1) != -1)
+        r = 0, fprintf(stderr, "***FAILED*** %s: empty filter buffer not rejected\n", __func__);
+
+    return r;
+}
+
 int BRPeerManagerTests()
 {
     int r = 1;
@@ -2788,6 +2992,8 @@ int BRRunTests()
     printf("%s\n", (BRBloomFilterTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRMerkleBlockTests...               ");
     printf("%s\n", (BRMerkleBlockTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWBlockFilterTests...               ");
+    printf("%s\n", (BWBlockFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
     printf("BRPeerManagerTests...               ");
     printf("%s\n", (BRPeerManagerTests()) ? "success" : (fail++, "***FAIL***"));

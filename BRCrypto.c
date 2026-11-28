@@ -600,6 +600,50 @@ uint32_t BRMurmur3_32(const void *data, size_t len, uint32_t seed)
     return h;
 }
 
+// SipHash-2-4: https://131002.net/siphash/siphash.pdf
+
+#define sipround(v0, v1, v2, v3) do {\
+    (v0) += (v1), (v1) = rol64((v1), 13), (v1) ^= (v0), (v0) = rol64((v0), 32);\
+    (v2) += (v3), (v3) = rol64((v3), 16), (v3) ^= (v2);\
+    (v0) += (v3), (v3) = rol64((v3), 21), (v3) ^= (v0);\
+    (v2) += (v1), (v1) = rol64((v1), 17), (v1) ^= (v2), (v2) = rol64((v2), 32);\
+} while (0)
+
+static uint64_t _le64(const uint8_t *p)
+{
+    return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 |
+           (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40 | (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
+}
+
+uint64_t BWSipHash24(const void *key16, const void *data, size_t len)
+{
+    const uint8_t *k = key16, *d = data;
+    uint64_t k0 = _le64(k), k1 = _le64(k + 8), m, b = (uint64_t)len << 56;
+    uint64_t v0 = k0 ^ 0x736f6d6570736575ULL, v1 = k1 ^ 0x646f72616e646f6dULL,
+             v2 = k0 ^ 0x6c7967656e657261ULL, v3 = k1 ^ 0x7465646279746573ULL;
+    size_t i, end = len - (len % 8);
+
+    assert(key16 != NULL);
+    assert(data != NULL || len == 0);
+
+    for (i = 0; i < end; i += 8) {
+        m = _le64(d + i);
+        v3 ^= m;
+        sipround(v0, v1, v2, v3);
+        sipround(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+
+    for (size_t j = 0; i + j < len; j++) b |= (uint64_t)d[i + j] << (8*j);
+    v3 ^= b;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    v0 ^= b;
+    v2 ^= 0xff;
+    for (int r = 0; r < 4; r++) sipround(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
 // HMAC(key, data) = hash((key xor opad) || hash((key xor ipad) || data))
 // opad = 0x5c5c5c...5c5c
 // ipad = 0x363636...3636
