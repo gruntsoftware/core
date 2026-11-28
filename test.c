@@ -2120,6 +2120,49 @@ int BRWalletTests()
     return r;
 }
 
+int BWWalletScriptPubKeysTests()
+{
+    int r = 1;
+    BRMasterPubKey mpk = BRBIP32MasterPubKey("", 1);
+    BRWallet *w = BRWalletNew(NULL, 0, mpk);
+    size_t addrsCount, scriptsCount;
+
+    BRWalletUnusedAddrs(w, NULL, SEQUENCE_GAP_LIMIT_EXTERNAL + 100, 0);
+    BRWalletUnusedAddrs(w, NULL, SEQUENCE_GAP_LIMIT_INTERNAL + 100, 1);
+    addrsCount = BRWalletAllAddrs(w, NULL, 0);
+    scriptsCount = BWWalletAllScriptPubKeys(w, NULL, 0);
+
+    if (addrsCount == 0 || scriptsCount != addrsCount)
+        r = 0, fprintf(stderr, "***FAILED*** %s: count %zu != %zu\n", __func__, scriptsCount, addrsCount);
+
+    BRAddress *addrs = calloc(addrsCount, sizeof(*addrs));
+    BWScriptPubKey *scripts = calloc(scriptsCount + 1, sizeof(*scripts));
+
+    addrsCount = BRWalletAllAddrs(w, addrs, addrsCount);
+    if (BWWalletAllScriptPubKeys(w, scripts, scriptsCount + 1) != addrsCount)
+        r = 0, fprintf(stderr, "***FAILED*** %s: written count\n", __func__);
+
+    for (size_t i = 0; i < addrsCount; i++) { // same order and content as BRWalletAllAddrs()
+        uint8_t script[BW_SCRIPT_PUBKEY_MAX];
+        size_t len = BRAddressScriptPubKey(script, sizeof(script), addrs[i].s);
+        char addr[sizeof(BRAddress)];
+
+        if (len == 0 || scripts[i].len != len || memcmp(scripts[i].script, script, len) != 0)
+            r = 0, fprintf(stderr, "***FAILED*** %s: script %zu doesn't match %s\n", __func__, i, addrs[i].s);
+        if (BRAddressFromScriptPubKey(addr, sizeof(addr), scripts[i].script, scripts[i].len) == 0 ||
+            strcmp(addr, addrs[i].s) != 0 || ! BRWalletContainsAddress(w, addr))
+            r = 0, fprintf(stderr, "***FAILED*** %s: script %zu doesn't map back to a wallet address\n", __func__, i);
+    }
+
+    if (BWWalletAllScriptPubKeys(w, scripts, 3) != 3) // a short buffer is filled, not overrun
+        r = 0, fprintf(stderr, "***FAILED*** %s: short buffer\n", __func__);
+
+    free(addrs);
+    free(scripts);
+    BRWalletFree(w);
+    return r;
+}
+
 int BRBloomFilterTests()
 {
     int r = 1;
@@ -2991,6 +3034,8 @@ int BRRunTests()
     printf("%s\n", (BRRealChainDataTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRWalletTests...                    ");
     printf("%s\n", (BRWalletTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWWalletScriptPubKeysTests...       ");
+    printf("%s\n", (BWWalletScriptPubKeysTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRBloomFilterTests...               ");
     printf("%s\n", (BRBloomFilterTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRMerkleBlockTests...               ");
