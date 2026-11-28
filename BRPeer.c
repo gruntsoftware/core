@@ -28,6 +28,7 @@
 #include "BRSet.h"
 #include "BRArray.h"
 #include "BRCrypto.h"
+#include "BWCompactBlockFilter.h"
 #include "BRInt.h"
 #include <stdlib.h>
 #include <float.h>
@@ -121,6 +122,13 @@ typedef struct {
     BRTransaction *(*requestedTx)(void *info, UInt256 txHash);
     int (*networkIsReachable)(void *info);
     void (*threadCleanup)(void *info);
+    int cfMode; // compact filter (BIP157) mode, see BWPeerSetCompactFilterMode()
+    UInt256 lastHeaderHash; // last header passed to relayedBlock in compact filter mode, used as getheaders locator
+    void (*relayedCfcheckpt)(void *info, UInt256 stopHash, const UInt256 filterHeaders[], size_t count);
+    void (*relayedCfheaders)(void *info, UInt256 stopHash, UInt256 prevFilterHeader, const UInt256 filterHashes[],
+                             size_t count);
+    void (*relayedCfilter)(void *info, UInt256 blockHash, const uint8_t *filter, size_t filterLen);
+    void (*relayedFullBlock)(void *info, BWFullBlock *block);
     void **volatile pongInfo;
     void (**volatile pongCallback)(void *info, int success);
     void *volatile mempoolInfo;
@@ -166,6 +174,7 @@ static void _BRPeerDidConnect(BRPeer *peer)
         ctx->disconnectTime = DBL_MAX;
         ctx->status = BRPeerStatusConnected;
         peer_log(peer, "connected with lastblock: %"PRIu32, ctx->lastblock);
+        if (ctx->cfMode) BRPeerSendMessage(peer, NULL, 0, BW_MSG_SENDHEADERS); // BIP130
         if (ctx->connected) ctx->connected(ctx->info);
     }
 }
@@ -333,7 +342,7 @@ static int _BRPeerAcceptInvMessage(BRPeer *peer, const uint8_t *msg, size_t msgL
             off += 36;
         }
 
-        if (txCount > 0 && ! ctx->sentFilter && ! ctx->sentMempool && ! ctx->sentGetblocks) {
+        if (txCount > 0 && ! ctx->cfMode && ! ctx->sentFilter && ! ctx->sentMempool && ! ctx->sentGetblocks) {
             peer_log(peer, "got inv message before loading a filter");
             r = 0;
         }
@@ -347,6 +356,14 @@ static int _BRPeerAcceptInvMessage(BRPeer *peer, const uint8_t *msg, size_t msgL
             r = 0;
         }
         else {
+            if (ctx->cfMode) { // new blocks are fetched as headers, then filters, see BWPeerSetCompactFilterMode()
+                if (blockCount > 0 && ! UInt256IsZero(ctx->lastHeaderHash)) {
+                    BRPeerSendGetheaders(peer, &ctx->lastHeaderHash, 1, UINT256_ZERO);
+                }
+
+                blockCount = 0;
+            }
+
             if (! ctx->sentFilter && ! ctx->sentGetblocks) blockCount = 0;
             if (blockCount == 1 && UInt256Eq(ctx->lastBlockHash, UInt256Get(blocks[0]))) blockCount = 0;
             if (blockCount == 1) ctx->lastBlockHash = UInt256Get(blocks[0]);
@@ -450,6 +467,34 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
         peer_log(peer, "malformed headers message, length is %zu, should be %zu for %zu header(s)", msgLen,
                  BRVarIntSize(count) + 81*count, count);
         r = 0;
+    }
+    else if (ctx->cfMode) { // pass every header on, and request the next batch after a full one
+        time_t now = time(NULL);
+
+        peer_log(peer, "got %zu header(s)", count);
+
+        for (size_t i = 0; r && i < count; i++) {
+            BRMerkleBlock *block = BRMerkleBlockParse(&msg[off + 81*i], 81);
+
+            if (! BRMerkleBlockIsValid(block, (uint32_t)now)) {
+                peer_log(peer, "invalid block header: %s", u256hex(block->blockHash));
+                BRMerkleBlockFree(block);
+                r = 0;
+            }
+            else {
+                ctx->lastHeaderHash = block->blockHash;
+                if (ctx->relayedBlock) ctx->relayedBlock(ctx->info, block);
+                else BRMerkleBlockFree(block);
+            }
+        }
+
+        if (r && count >= BW_MAX_CFHEADERS_REQUEST) {
+            UInt256 locators[2];
+
+            BRSHA256_2(&locators[0], &msg[off + 81*(count - 1)], 80);
+            BRSHA256_2(&locators[1], &msg[off], 80);
+            BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
+        }
     }
     else {
         peer_log(peer, "got %zu header(s)", count);
@@ -808,6 +853,136 @@ static int _BRPeerAcceptFeeFilterMessage(BRPeer *peer, const uint8_t *msg, size_
     return r;
 }
 
+// reads the filter type byte and the 32 byte hash that start every BIP157 response
+static int _BWPeerReadCfPrefix(BRPeer *peer, const char *type, const uint8_t *msg, size_t msgLen, UInt256 *hash)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+
+    if (! ctx->cfMode) {
+        peer_log(peer, "got %s message without compact filter mode", type);
+        return 0;
+    }
+
+    if (msgLen < 1 + sizeof(UInt256)) {
+        peer_log(peer, "malformed %s message, length is %zu", type, msgLen);
+        return 0;
+    }
+
+    if (msg[0] != BW_COMPACT_BLOCK_FILTER_BASIC) {
+        peer_log(peer, "got %s message with unrequested filter type %u", type, msg[0]);
+        return 0;
+    }
+
+    *hash = UInt256Get(&msg[1]);
+    return 1;
+}
+
+// reads count followed by count hashes at off into a newly allocated array, returns NULL if malformed
+static UInt256 *_BWPeerReadHashes(const uint8_t *msg, size_t msgLen, size_t off, size_t maxCount, size_t *count)
+{
+    size_t len = 0;
+    uint64_t n = (off < msgLen) ? BRVarInt(&msg[off], msgLen - off, &len) : 0;
+    UInt256 *hashes;
+
+    if (len == 0 || n > maxCount || off + len + n*sizeof(UInt256) != msgLen) return NULL;
+    off += len;
+    hashes = malloc((n ? n : 1)*sizeof(*hashes));
+    assert(hashes != NULL);
+    for (size_t i = 0; i < n; i++) hashes[i] = UInt256Get(&msg[off + i*sizeof(UInt256)]);
+    *count = (size_t)n;
+    return hashes;
+}
+
+static int _BWPeerAcceptCfcheckptMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    UInt256 stopHash, *headers;
+    size_t count = 0;
+
+    if (! _BWPeerReadCfPrefix(peer, BW_MSG_CFCHECKPT, msg, msgLen, &stopHash)) return 0;
+    // one checkpoint per 1000 blocks, this bounds it far above any real chain
+    headers = _BWPeerReadHashes(msg, msgLen, 1 + sizeof(UInt256), 100000, &count);
+
+    if (! headers) {
+        peer_log(peer, "malformed cfcheckpt message, length is %zu", msgLen);
+        return 0;
+    }
+
+    peer_log(peer, "got cfcheckpt with %zu filter header(s)", count);
+    if (ctx->relayedCfcheckpt) ctx->relayedCfcheckpt(ctx->info, stopHash, headers, count);
+    free(headers);
+    return 1;
+}
+
+static int _BWPeerAcceptCfheadersMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    UInt256 stopHash, prevHeader, *hashes;
+    size_t count = 0;
+
+    if (! _BWPeerReadCfPrefix(peer, BW_MSG_CFHEADERS, msg, msgLen, &stopHash)) return 0;
+
+    if (msgLen < 1 + 2*sizeof(UInt256) ||
+        ! (hashes = _BWPeerReadHashes(msg, msgLen, 1 + 2*sizeof(UInt256), BW_MAX_CFHEADERS_REQUEST, &count))) {
+        peer_log(peer, "malformed cfheaders message, length is %zu", msgLen);
+        return 0;
+    }
+
+    prevHeader = UInt256Get(&msg[1 + sizeof(UInt256)]);
+    peer_log(peer, "got cfheaders with %zu filter hash(es)", count);
+    if (ctx->relayedCfheaders) ctx->relayedCfheaders(ctx->info, stopHash, prevHeader, hashes, count);
+    free(hashes);
+    return 1;
+}
+
+static int _BWPeerAcceptCfilterMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    UInt256 blockHash;
+    size_t off = 1 + sizeof(UInt256), len = 0;
+    uint64_t filterLen;
+
+    if (! _BWPeerReadCfPrefix(peer, BW_MSG_CFILTER, msg, msgLen, &blockHash)) return 0;
+    filterLen = (off < msgLen) ? BRVarInt(&msg[off], msgLen - off, &len) : 0;
+
+    if (len == 0 || off + len + filterLen != msgLen) {
+        peer_log(peer, "malformed cfilter message, length is %zu", msgLen);
+        return 0;
+    }
+
+    if (ctx->relayedCfilter) ctx->relayedCfilter(ctx->info, blockHash, &msg[off + len], (size_t)filterLen);
+    return 1;
+}
+
+static int _BWPeerAcceptBlockMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    BWFullBlock *block;
+
+    if (! ctx->cfMode) {
+        peer_log(peer, "got block message without compact filter mode");
+        return 0;
+    }
+
+    block = BWFullBlockParse(msg, msgLen);
+
+    if (! block) {
+        peer_log(peer, "malformed block message with length: %zu", msgLen);
+        return 0;
+    }
+
+    if (! BRMerkleBlockIsValid(block->header, (uint32_t)time(NULL))) {
+        peer_log(peer, "invalid block: %s", u256hex(block->header->blockHash));
+        BWFullBlockFree(block);
+        return 0;
+    }
+
+    peer_log(peer, "got block %s with %zu tx", u256hex(block->header->blockHash), block->txCount);
+    if (ctx->relayedFullBlock) ctx->relayedFullBlock(ctx->info, block);
+    else BWFullBlockFree(block);
+    return 1;
+}
+
 static int _BRPeerAcceptMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen, const char *type)
 {
     BRPeerContext *ctx = (BRPeerContext *)peer;
@@ -834,6 +1009,10 @@ static int _BRPeerAcceptMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen,
     else if (strncmp(MSG_MERKLEBLOCK, type, 12) == 0) r = _BRPeerAcceptMerkleblockMessage(peer, msg, msgLen);
     else if (strncmp(MSG_REJECT, type, 12) == 0) r = _BRPeerAcceptRejectMessage(peer, msg, msgLen);
     else if (strncmp(MSG_FEEFILTER, type, 12) == 0) r = _BRPeerAcceptFeeFilterMessage(peer, msg, msgLen);
+    else if (strncmp(BW_MSG_CFILTER, type, 12) == 0) r = _BWPeerAcceptCfilterMessage(peer, msg, msgLen);
+    else if (strncmp(BW_MSG_CFHEADERS, type, 12) == 0) r = _BWPeerAcceptCfheadersMessage(peer, msg, msgLen);
+    else if (strncmp(BW_MSG_CFCHECKPT, type, 12) == 0) r = _BWPeerAcceptCfcheckptMessage(peer, msg, msgLen);
+    else if (strncmp(MSG_BLOCK, type, 12) == 0) r = _BWPeerAcceptBlockMessage(peer, msg, msgLen);
     else peer_log(peer, "dropping %s, length %zu, not implemented", type, msgLen);
 
     return r;
@@ -1348,7 +1527,7 @@ void BRPeerSendVersionMessage(BRPeer *peer)
     off += userAgentLen;
     UInt32SetLE(&msg[off], 0); // last block received
     off += sizeof(uint32_t);
-    msg[off++] = 0; // relay transactions (0 for SPV bloom filter mode)
+    msg[off++] = (ctx->cfMode) ? 1 : 0; // relay transactions (0 for SPV bloom filter mode, 1 for compact filters)
     BRPeerSendMessage(peer, msg, sizeof(msg), MSG_VERSION);
 }
 
@@ -1541,6 +1720,87 @@ void BRPeerRerequestBlocks(BRPeer *peer, UInt256 fromBlock)
         array_rm_range(ctx->knownBlockHashes, 0, i - 1);
         peer_log(peer, "re-requesting %zu block(s)", array_count(ctx->knownBlockHashes));
         BRPeerSendGetdata(peer, NULL, 0, ctx->knownBlockHashes, array_count(ctx->knownBlockHashes));
+    }
+}
+
+void BWPeerSetCompactFilterMode(BRPeer *peer, int enabled)
+{
+    ((BRPeerContext *)peer)->cfMode = (enabled != 0);
+}
+
+int BWPeerCompactFilterMode(BRPeer *peer)
+{
+    return ((BRPeerContext *)peer)->cfMode;
+}
+
+void BWPeerSetCompactFilterCallbacks(BRPeer *peer,
+                                     void (*relayedCfcheckpt)(void *info, UInt256 stopHash,
+                                                              const UInt256 filterHeaders[], size_t count),
+                                     void (*relayedCfheaders)(void *info, UInt256 stopHash, UInt256 prevFilterHeader,
+                                                              const UInt256 filterHashes[], size_t count),
+                                     void (*relayedCfilter)(void *info, UInt256 blockHash, const uint8_t *filter,
+                                                            size_t filterLen),
+                                     void (*relayedFullBlock)(void *info, BWFullBlock *block))
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+
+    ctx->relayedCfcheckpt = relayedCfcheckpt;
+    ctx->relayedCfheaders = relayedCfheaders;
+    ctx->relayedCfilter = relayedCfilter;
+    ctx->relayedFullBlock = relayedFullBlock;
+}
+
+void BWPeerSendGetcfcheckpt(BRPeer *peer, UInt256 stopHash)
+{
+    uint8_t msg[1 + sizeof(UInt256)];
+
+    msg[0] = BW_COMPACT_BLOCK_FILTER_BASIC;
+    UInt256Set(&msg[1], stopHash);
+    BRPeerSendMessage(peer, msg, sizeof(msg), BW_MSG_GETCFCHECKPT);
+}
+
+// getcfheaders and getcfilters share a format: filter type, start height, stop hash
+static void _BWPeerSendCfRange(BRPeer *peer, uint32_t startHeight, UInt256 stopHash, const char *type)
+{
+    uint8_t msg[1 + sizeof(uint32_t) + sizeof(UInt256)];
+
+    msg[0] = BW_COMPACT_BLOCK_FILTER_BASIC;
+    UInt32SetLE(&msg[1], startHeight);
+    UInt256Set(&msg[1 + sizeof(uint32_t)], stopHash);
+    peer_log(peer, "calling %s from height %"PRIu32" to %s", type, startHeight, u256hex(stopHash));
+    BRPeerSendMessage(peer, msg, sizeof(msg), type);
+}
+
+void BWPeerSendGetcfheaders(BRPeer *peer, uint32_t startHeight, UInt256 stopHash)
+{
+    _BWPeerSendCfRange(peer, startHeight, stopHash, BW_MSG_GETCFHEADERS);
+}
+
+void BWPeerSendGetcfilters(BRPeer *peer, uint32_t startHeight, UInt256 stopHash)
+{
+    _BWPeerSendCfRange(peer, startHeight, stopHash, BW_MSG_GETCFILTERS);
+}
+
+void BWPeerSendGetFullBlocks(BRPeer *peer, const UInt256 blockHashes[], size_t blockCount)
+{
+    if (blockCount > MAX_GETDATA_HASHES) {
+        peer_log(peer, "couldn't send getdata, %zu is too many items, max is %d", blockCount, MAX_GETDATA_HASHES);
+    }
+    else if (blockCount > 0) {
+        size_t off = 0, msgLen = BRVarIntSize(blockCount) + (sizeof(uint32_t) + sizeof(UInt256))*blockCount;
+        uint8_t msg[msgLen];
+
+        off += BRVarIntSet(&msg[off], msgLen, blockCount);
+
+        for (size_t i = 0; i < blockCount; i++) {
+            UInt32SetLE(&msg[off], inv_block);
+            off += sizeof(uint32_t);
+            UInt256Set(&msg[off], blockHashes[i]);
+            off += sizeof(UInt256);
+        }
+
+        ((BRPeerContext *)peer)->sentGetdata = 1;
+        BRPeerSendMessage(peer, msg, off, MSG_GETDATA);
     }
 }
 

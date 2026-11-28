@@ -27,6 +27,7 @@
 
 #include "BRTransaction.h"
 #include "BRMerkleBlock.h"
+#include "BWFullBlock.h"
 #include "BRAddress.h"
 #include "BRInt.h"
 #include <stddef.h>
@@ -54,6 +55,7 @@ extern "C" {
 
 #define SERVICES_NODE_NETWORK 0x01 // services value indicating a node carries full blocks, not just headers
 #define SERVICES_NODE_BLOOM   0x04 // BIP111: https://github.com/bitcoin/bips/blob/master/bip-0111.mediawiki
+#define BW_SERVICES_NODE_COMPACT_FILTERS 0x40 // BIP157: https://github.com/bitcoin/bips/blob/master/bip-0157.mediawiki
 
 #define BW_VERSION "2.1"
 #define USER_AGENT "/brainwallet-core:" BW_VERSION "/"
@@ -81,6 +83,18 @@ extern "C" {
 #define MSG_ALERT       "alert"
 #define MSG_REJECT      "reject"   // described in BIP61: https://github.com/bitcoin/bips/blob/master/bip-0061.mediawiki
 #define MSG_FEEFILTER   "feefilter"// described in BIP133 https://github.com/bitcoin/bips/blob/master/bip-0133.mediawiki
+
+// BIP157 compact block filter messages, and BIP130 sendheaders
+#define BW_MSG_GETCFILTERS  "getcfilters"
+#define BW_MSG_CFILTER      "cfilter"
+#define BW_MSG_GETCFHEADERS "getcfheaders"
+#define BW_MSG_CFHEADERS    "cfheaders"
+#define BW_MSG_GETCFCHECKPT "getcfcheckpt"
+#define BW_MSG_CFCHECKPT    "cfcheckpt"
+#define BW_MSG_SENDHEADERS  "sendheaders"
+
+#define BW_MAX_CFILTERS_REQUEST  1000 // BIP157 limit on blocks per getcfilters
+#define BW_MAX_CFHEADERS_REQUEST 2000 // BIP157 limit on blocks per getcfheaders
 
 #define REJECT_INVALID     0x10 // transaction is invalid for some reason (invalid signature, output value > input, etc)
 #define REJECT_SPENT       0x12 // an input is already spent
@@ -194,6 +208,48 @@ void BRPeerSendPing(BRPeer *peer, void *info, void (*pongCallback)(void *info, i
 
 // useful to get additional tx after a bloom filter update
 void BRPeerRerequestBlocks(BRPeer *peer, UInt256 fromBlock);
+
+// ---- compact block filters (BIP157/158) ----
+
+// compact filter mode replaces bloom filter (BIP37) behaviour for this peer, set it before BRPeerConnect():
+// - the version message asks the peer to relay all transactions (needed to see unconfirmed wallet transactions)
+// - after the handshake, sendheaders asks the peer to announce new blocks with headers messages
+// - headers messages are passed to relayedBlock in batches of up to 2000, requesting the next batch automatically,
+//   without switching to merkleblock download
+// - block announcements in inv messages trigger getheaders, and every unknown transaction in an inv is requested
+// - cfilter, cfheaders, cfcheckpt and block messages are accepted (they are rejected otherwise)
+void BWPeerSetCompactFilterMode(BRPeer *peer, int enabled);
+int BWPeerCompactFilterMode(BRPeer *peer);
+
+// info is the info pointer given to BRPeerSetCallbacks()
+// void relayedCfcheckpt(void *, UInt256, const UInt256[], size_t) - called when a "cfcheckpt" message is received,
+//   with the stop hash and the filter headers at every 1000th block up to it
+// void relayedCfheaders(void *, UInt256, UInt256, const UInt256[], size_t) - called when a "cfheaders" message is
+//   received, with the stop hash, the filter header of the block before the first one, and the filter hashes
+// void relayedCfilter(void *, UInt256, const uint8_t *, size_t) - called when a "cfilter" message is received, with
+//   the block hash and the serialized filter
+// void relayedFullBlock(void *, BWFullBlock *) - called when a "block" message is received and its merkle root and
+//   proof-of-work are valid. the callee owns the block and must free it with BWFullBlockFree()
+void BWPeerSetCompactFilterCallbacks(BRPeer *peer,
+                                     void (*relayedCfcheckpt)(void *info, UInt256 stopHash,
+                                                              const UInt256 filterHeaders[], size_t count),
+                                     void (*relayedCfheaders)(void *info, UInt256 stopHash, UInt256 prevFilterHeader,
+                                                              const UInt256 filterHashes[], size_t count),
+                                     void (*relayedCfilter)(void *info, UInt256 blockHash, const uint8_t *filter,
+                                                            size_t filterLen),
+                                     void (*relayedFullBlock)(void *info, BWFullBlock *block));
+
+// requests basic filter headers at every 1000th block up to stopHash
+void BWPeerSendGetcfcheckpt(BRPeer *peer, UInt256 stopHash);
+
+// requests basic filter hashes for blocks startHeight through stopHash (at most BW_MAX_CFHEADERS_REQUEST blocks)
+void BWPeerSendGetcfheaders(BRPeer *peer, uint32_t startHeight, UInt256 stopHash);
+
+// requests basic filters for blocks startHeight through stopHash (at most BW_MAX_CFILTERS_REQUEST blocks)
+void BWPeerSendGetcfilters(BRPeer *peer, uint32_t startHeight, UInt256 stopHash);
+
+// requests full blocks (inv type MSG_BLOCK, sent without witness and MWEB data)
+void BWPeerSendGetFullBlocks(BRPeer *peer, const UInt256 blockHashes[], size_t blockCount);
 
 // returns a hash value for peer suitable for use in a hashtable
 inline static size_t BRPeerHash(const void *peer)
