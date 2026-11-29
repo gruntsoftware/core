@@ -36,6 +36,14 @@ typedef struct {
     uint32_t target;
 } BRCheckPoint;
 
+// BIP157 basic filter header at a block height that's a multiple of 1000, the heights getcfcheckpt reports. used to
+// catch peers serving a wrong filter header chain, even when every connected peer is dishonest. the hash is in the
+// usual reversed (display) byte order, like BRCheckPoint
+typedef struct {
+    uint32_t height;
+    UInt256 filterHeader;
+} BWFilterCheckPoint;
+
 typedef struct {
     const char * const *dnsSeeds; // NULL terminated array of dns seeds
     uint16_t standardPort;
@@ -44,6 +52,8 @@ typedef struct {
     int (*verifyDifficulty)(const BRMerkleBlock *block, const BRSet *blockSet); // blockSet must have last 2016 blocks
     const BRCheckPoint *checkpoints;
     size_t checkpointsCount;
+    const BWFilterCheckPoint *filterCheckpoints; // sorted by height, may be NULL
+    size_t filterCheckpointsCount;
 } BRChainParams;
 
 static const char *BRMainNetDNSSeeds[] = {
@@ -125,6 +135,99 @@ static int BRMainNetVerifyDifficulty(const BRMerkleBlock *block, const BRSet *bl
     return 1;
 }
 
+// filter header checkpoints. every 100,000 blocks, plus the heights ltcsuite/neutrino hardcodes
+// (chainsync/filtercontrol.go). values from getcfcheckpt on 2026-11-29: mainnet agreed by 8 nodes in different /16
+// networks, testnet by 4, and both agree with every neutrino value at a height that's a multiple of 1000
+static const BWFilterCheckPoint BWMainNetFilterCheckpoints[] = {
+    {   50000, uint256_init("40ef276cc92c0edf323ee0be4cda6d72007846470329a150547947d52064841c") },
+    {  100000, uint256_init("16481d67008768cbbfde5a5a4440cb53cc7c6bf6fa7d619aafbcfaa4a708830e") },
+    {  150000, uint256_init("60f41c9a1e84590c14783413df2b4d865d4b09fee90ee50b48999a3877e8bc5f") },
+    {  200000, uint256_init("1d8ae5508739c0d545312b210d2f17cb0bf84ced29ab2dacbd47485b12036766") },
+    {  250000, uint256_init("60f3a67c5f95e4b34048b9c6df43580f587da749d3adab6cc7293c255155de08") },
+    {  300000, uint256_init("c3ce44651b1cce4b7b2fcd07861948363759f95c9a7e03e1ac7e4f79b9cc7763") },
+    {  350000, uint256_init("43d979781b215b365cc94be7e5205aaf24607d64088a81e8c87e686051da720b") },
+    {  400000, uint256_init("aeee99ab1ebb87053bfb0956f2482320a6f1aa18b76b90066fcb6da7303a7aa7") },
+    {  500000, uint256_init("f8aaf8bb9ec1b9e2dae9c9e37e12d0be9712572bfbd1de15a4fda4b39539136c") },
+    {  550000, uint256_init("6657d5df5779ee936841b3979a950467666e47d6dae74b77b8249fac1d226c6d") },
+    {  600000, uint256_init("491a699439130c8898d488f4eb88528604ac6721dc2775b8567ef62847840174") },
+    {  650000, uint256_init("8e0d153a67219128c5be6c1eafecb358d7c32fb78f7188dcce067a3340b57f54") },
+    {  700000, uint256_init("9c458879fc6ec919c9040400618699e64b7ff175cf420788b3c68dadfdf8582a") },
+    {  800000, uint256_init("255c19740ce1a58c7949d0e46f70531e6b7c3bb350628678547bebb33c33d575") },
+    {  801000, uint256_init("c4fd4b38ecc56f1cb35037c2ff8395b48c477368d0edeec16bc7dd065314685e") },
+    {  900000, uint256_init("a77129696be339d07a46836c8cda71e93d1812b5806a1a4c047c3e35913c7b89") },
+    {  901000, uint256_init("62752d9fd50e1876a731087f6fcc28abad5f25d51d7eb04351f81bf80096f31f") },
+    { 1000000, uint256_init("e03c30f2a04b22fe47567199fea2688f1f113cded3e4d367429061c038b8a33e") },
+    { 1001000, uint256_init("2e73db026373af029f37201515870f607b9ad9f541811e65208e228f3719ba95") },
+    { 1100000, uint256_init("f583e403d23f35665f91b6a4e53428b7adc741f1a482650612d7ac38cb282ba1") },
+    { 1101000, uint256_init("2f157ca9fd36cb5cf7bd5a881e40c112c82a35dab578dd8b57747211a68fe296") },
+    { 1200000, uint256_init("62fe92d209d85aed226b674882340933d4ef2932995b118d2582f319d2009237") },
+    { 1201000, uint256_init("9bfb167a5b3e41567315fe1ba8ecbb964cc7fac11b37c9e874a3beb79f6fca5d") },
+    { 1300000, uint256_init("0810cb0a8d04b7e06159d59afedc795b6ed487d9686e362c3a5ca81485cf9a79") },
+    { 1301000, uint256_init("0074cd8e4c41407320ca0b3d640265114ec184ae29970a9ab04d6d7e6c67cc43") },
+    { 1400000, uint256_init("9ea23bd8815ff3fc7f03054f9dc16c3cb41af64f69955ea4e54f3ff65fe1f1c4") },
+    { 1403000, uint256_init("b99e248cea04bdcf8cc988ea5ebc91b6e7a190c6896a9df718f1b702cf636b28") },
+    { 1500000, uint256_init("baf7307324a94c0330716d592c87797e8e7f3a3c4e3c7d94480b24dd50308576") },
+    { 1505000, uint256_init("ffdf8b4637b533a5848563d8541a116c3cf1584bef07a05fd11ed4ba0b61e10c") },
+    { 1600000, uint256_init("b86855d64d492c65f5ca5bdca38d601e06455f6b6ece3f73be70f6f22bd1e74a") },
+    { 1603000, uint256_init("c9c115714f37e5e325effc9a386a5659844a5abfa6c25695fd591c4a61933b13") },
+    { 1700000, uint256_init("94b73a1855a184b6081f2b86de01f04e03f50d39c998ba3b1a74f7def952ced8") },
+    { 1701000, uint256_init("f6bee45920a347c2b245a5c9796c20268c27bc7143c7c62ac0ac2cc9b5dcdace") },
+    { 1781000, uint256_init("6d2505ff9d8ecaa573db0bb3aa34fc48986de30a39d29c3137333d753ae2b868") },
+    { 1800000, uint256_init("c6647e3a3f1a268d78a2127a812c44c9a95d02494b23dee542a7589294be70f8") },
+    { 1865000, uint256_init("ed28ca668aafad16b94dea78e2ed738dcfb64eedc2f49ccab670071c26d210ee") },
+    { 1900000, uint256_init("214b12ea43795245d13f53322cbcf276934d19d4ad54332d97a982e5913c6bcf") },
+    { 1999000, uint256_init("01569255d7f6b3f1297b1b59538d443ac8f5a3e0dd8dcf48a4ca564f2e017ce1") },
+    { 2000000, uint256_init("50af3d09477d5e9305f75c6e2ecf817fcd773f69dfdf2e3fa4e2ae196cbcf8c8") },
+    { 2100000, uint256_init("7b1de61102e88d6b6144f056300550f884316b6e44a893242910461e076262b3") },
+    { 2101000, uint256_init("c52a617fe976ff7a1ddb282cf0d86f966ffe6f83c1d8f56fce115a1228ef59de") },
+    { 2200000, uint256_init("01e01c1cacb1646c7c52fbf3432e3fec68d61370b89905d7e0a5d074e5c583b4") },
+    { 2215000, uint256_init("da27b1459b1105d9e95f8709215a9e990d1a5f827b3f0603e8759a4b9915e3b6") },
+    { 2300000, uint256_init("e65b83afb84629c65b5f7ada2e65130ca63610578bd370f10950ede053fe7a09") },
+    { 2400000, uint256_init("2c745df81978836ef5302fd843be08490b48ef6367734e0014772655545a017d") },
+    { 2500000, uint256_init("bf45a3d7faa113ff6688a61b626ab3bac2bf88770a0d208fd163d732250a29b6") },
+    { 2600000, uint256_init("a6cf2ddba61f3ac2e138adddcb0e65f7567002abd50e04a35a72b81ff8feab8f") },
+    { 2700000, uint256_init("4aadb9f3988a0db24c70dd04db11689d6ff16f18153a25f4e30606175e4e30f3") },
+    { 2800000, uint256_init("c37780ddbec7355c59e4841ee61f186880e56cde527db1a6bb041d8f6fcd7964") },
+    { 2900000, uint256_init("631d1af4700fd80287bc1dfb6a33fe2cd690a04d61dc1455f554b731ee650040") },
+    { 3000000, uint256_init("7de081e269c26203aa194df87292d4124c8bd5d931a82a3cf28376e171934ccb") },
+    { 3100000, uint256_init("72f9357b08ea3ea0d31a267bf7ff762731caf585fc00a26f9529c6751487d179") },
+    { 3200000, uint256_init("089698dd97e4437e5e4412031ea5d637a438c4ab12923d658a2f8a402fe9e43f") }
+};
+
+static const BWFilterCheckPoint BWTestNetFilterCheckpoints[] = {
+    {   10000, uint256_init("3b98491e48c3f89e6aba3466ab2f1ba802faef6e5ea92c7b0bcc20682ba44465") },
+    {  100000, uint256_init("365a055e51358323a168400e199f08a7ffb23224adee57bb720a4ddad32076c3") },
+    {  101000, uint256_init("8b54ceec6cde1f1b20e6ac2b28dcf3d72c51799760e625b156fca8b7c5c0a558") },
+    {  200000, uint256_init("c1e3c9cd99c19b07afa3ebafb462998dac56f833cad3b7015c88c518dd65acad") },
+    {  300000, uint256_init("791145d2e680661828853fed77bc0010793c3f3665fdcf81488e6e785add1662") },
+    {  303000, uint256_init("3ff217c2f372bc3bb7273e085906183f8afac1858922c710e05d2f961357b21f") },
+    {  400000, uint256_init("5aa219a7ba01426aba2819482cb74d5364a39f858e35b1cc9f630e8d4d869222") },
+    {  500000, uint256_init("d9b4c8876f45387ad9b0cf5fe76139a6d21656671b438c64e545aa0ec572f49e") },
+    {  505000, uint256_init("1b7ebeabbcc37731932b09a68f36b4a3a54aa6067805a3ea6c057d866e8549d1") },
+    {  600000, uint256_init("48b8ccc095d108c5d3f8e3723a8d38ba40a0ffdf9423c0eb8079fbfc12078770") },
+    {  700000, uint256_init("44b006ff299b0009d7cc31ab7bfbc60555392be2b21c5a5d7f74da0d2b7ebd89") },
+    {  707000, uint256_init("ec15c1a28981cb19096b5b9aea2f2389fc41e755a1b0228f27f2976d50851e21") },
+    {  800000, uint256_init("719974590f48011251eea3629becf7a616e882103566441e3003491641adaf91") },
+    {  900000, uint256_init("88603531ecb7b25c88e457fa0cb724575ba35820b7cbe0b21896586544bb5cd2") },
+    {  909000, uint256_init("cd51428ecfbe42bcd3920c42eaa1ad14d5b2eecff7d8a57d70df9e0b247f5b4a") },
+    { 1000000, uint256_init("a532b6546a503a07c94d7948a59b939b8c70ee8e5985414f946a20384648812a") },
+    { 1100000, uint256_init("9117586a987fb0875647a978a5ef09122d74022be51f14d97863fb6e37c537bd") },
+    { 1111000, uint256_init("52a74833414ded5b7bdc7e274b0107569adcdb09cdd9f75bf25ad8793aac437c") },
+    { 1200000, uint256_init("7de8ff29c9f7827b6016747805cc005a1daea744e79efed257405394ffd21751") },
+    { 1300000, uint256_init("b388a9fbbcf9aa60c0bbcff3a60f204db5b6d4ab045347f3e5fc16c79801d0a6") },
+    { 1313000, uint256_init("c81c0db37c5bcf27ba973215770a8a17630cb85db5035f898c94d1964b9b856a") },
+    { 1351000, uint256_init("fd0d8cd62d0ce53ae003c5bd32db4943f330e4a1cc9ea09be6a34325085016e4") },
+    { 1400000, uint256_init("df35a87116c3c09de9007f22973523fd0671505d24e5ff78298b642811568823") },
+    { 1500000, uint256_init("174b526c613696b18b795dd60a051a988afba0bd61fed8fe15d270729e654b4f") },
+    { 1600000, uint256_init("b9e663ac8c985c5e54668aeac59a76210835e256980c5211e195990464ceacc0") },
+    { 1700000, uint256_init("401217b32249c7ca0a6386523211785d04111b2611db1e4edd9b378e0adfcfa3") },
+    { 1800000, uint256_init("dbe3868a1746730584bd93a059f4f9ae48d9886f4dad1c67b279b7142cab9073") },
+    { 1900000, uint256_init("f3109d76a35c7500dbf17f51bc306914ee3084f34837730c8a44c6bbadc25975") },
+    { 2000000, uint256_init("3522c596f8ce1e0befedd2b39972dfd0d019271fcc884a44aef11d2550643e6c") },
+    { 2100000, uint256_init("86902f271933144af0e2d239b5f22c24a5da11c0161402246fb5618ae0a3efd5") },
+    { 2200000, uint256_init("99a561d5ab3ac3a597179effd9106d13ca00623ff80f2e2b14af41a71793b2f6") }
+};
+
 static int BRTestNetVerifyDifficulty(const BRMerkleBlock *block, const BRSet *blockSet)
 {
     return 1; // XXX skip testnet difficulty check for now
@@ -137,7 +240,9 @@ static const BRChainParams BRMainNetParams = {
     0,          // services
     BRMainNetVerifyDifficulty,
     BRMainNetCheckpoints,
-    sizeof(BRMainNetCheckpoints) / sizeof(*BRMainNetCheckpoints)};
+    sizeof(BRMainNetCheckpoints) / sizeof(*BRMainNetCheckpoints),
+    BWMainNetFilterCheckpoints,
+    sizeof(BWMainNetFilterCheckpoints) / sizeof(*BWMainNetFilterCheckpoints)};
 
 static const BRChainParams BRTestNetParams = {
     BRTestNetDNSSeeds,
@@ -146,6 +251,8 @@ static const BRChainParams BRTestNetParams = {
     0,          // services
     BRTestNetVerifyDifficulty,
     BRTestNetCheckpoints,
-    sizeof(BRTestNetCheckpoints) / sizeof(*BRTestNetCheckpoints)};
+    sizeof(BRTestNetCheckpoints) / sizeof(*BRTestNetCheckpoints),
+    BWTestNetFilterCheckpoints,
+    sizeof(BWTestNetFilterCheckpoints) / sizeof(*BWTestNetFilterCheckpoints)};
 
 #endif // BRChainParams_h
