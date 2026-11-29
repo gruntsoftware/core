@@ -18,6 +18,13 @@ extern "C" {
 
 #define PEER_MAX_CONNECTIONS 8
 
+// how the chain is synced, see BWPeerManagerSetSyncMode()
+typedef enum {
+    BWSyncModeBloom = 0,       // BIP37 bloom filters, the default
+    BWSyncModeCompactFilters,  // BIP157/158 compact block filters
+    BWSyncModeBoth             // either: compact filters when a filter-serving download peer is connected, else bloom
+} BWSyncMode;
+
 typedef struct BRPeerManagerStruct BRPeerManager;
 
 // returns a newly allocated BRPeerManager struct that must be freed by calling BRPeerManagerFree()
@@ -46,6 +53,7 @@ void BRPeerManagerSetFixedPeer(BRPeerManager *manager, UInt128 address, uint16_t
 // sets the preferred peers, replacing any set earlier. core doesn't make http requests, so the app fetches these from
 // https://api.grunt.ltd/v1/litecoin/nodes and passes them in, with each node's "flags" value as BRPeer.services
 // - peers that don't advertise SERVICES_NODE_NETWORK and SERVICES_NODE_BLOOM are ignored
+// - used in BWSyncModeBloom and BWSyncModeBoth, see BWPeerManagerSetCompactFilterApiPeers() for compact filter peers
 // - a port of 0 means the standard port, timestamp and flags are ignored
 // - they're tried before any other peer, except that 2 connections are reserved for non-api peers
 // - other peers, including the hardcoded backup peers, take over if there are too few api peers or they don't work
@@ -53,6 +61,39 @@ void BRPeerManagerSetFixedPeer(BRPeerManager *manager, UInt128 address, uint16_t
 // thread-safe, call before BRPeerManagerConnect(), or while connected to apply to the next connection made
 // returns the number of peers accepted
 size_t BRPeerManagerSetApiPeers(BRPeerManager *manager, const BRPeer peers[], size_t peersCount);
+
+// sets the preferred compact filter peers, replacing any set earlier. the app fetches these from
+// https://api.grunt.ltd/v1/litecoin/compact-filter-nodes and passes them in the same way as BRPeerManagerSetApiPeers()
+// - peers that don't advertise SERVICES_NODE_NETWORK and BW_SERVICES_NODE_COMPACT_FILTERS are ignored
+// - used in BWSyncModeCompactFilters, and tried before the BRPeerManagerSetApiPeers() peers in BWSyncModeBoth
+// - otherwise the same rules as BRPeerManagerSetApiPeers()
+// returns the number of peers accepted
+size_t BWPeerManagerSetCompactFilterApiPeers(BRPeerManager *manager, const BRPeer peers[], size_t peersCount);
+
+// selects how the chain is synced, BWSyncModeBloom by default. the mobile clients choose, e.g. by network type and
+// sync progress. thread-safe, and can be called while connected:
+// - each peer's mode is fixed when it connects. in BWSyncModeCompactFilters every new peer is a compact filter peer.
+//   in BWSyncModeBoth a new peer is a compact filter peer if it is known to advertise compact filters, otherwise a
+//   bloom filter peer. compact filter peers must advertise BW_SERVICES_NODE_COMPACT_FILTERS, bloom peers
+//   SERVICES_NODE_BLOOM, or they're disconnected after the handshake
+// - changing mode disconnects the connected peers the new mode doesn't use, and new peers are connected in their
+//   place. the download peer, and so the active mode, changes at the next download peer selection
+// NOTE: compact filter sync is being built in stages. until filter download and matching land, compact filter mode
+// syncs block headers only and finds no wallet transactions in blocks, so apps should keep BWSyncModeBloom
+void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode);
+
+// the mode set with BWPeerManagerSetSyncMode()
+BWSyncMode BWPeerManagerSyncMode(BRPeerManager *manager);
+
+// the mode the current download peer syncs with: BWSyncModeCompactFilters or BWSyncModeBloom. when there's no download
+// peer, this returns the mode set with BWPeerManagerSetSyncMode()
+BWSyncMode BWPeerManagerActiveSyncMode(BRPeerManager *manager);
+
+// number of connected peers (handshake complete) advertising BW_SERVICES_NODE_COMPACT_FILTERS
+size_t BWPeerManagerCompactFilterPeerCount(BRPeerManager *manager);
+
+// number of connected peers (handshake complete) advertising SERVICES_NODE_BLOOM
+size_t BWPeerManagerBloomPeerCount(BRPeerManager *manager);
 
 BRPeerStatus BRPeerManagerConnectStatus(BRPeerManager *manager);
 uint16_t BRPeerManagerStandardPort(BRPeerManager *manager);
