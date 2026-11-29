@@ -3,6 +3,8 @@
 
 
 #include "BRPeerManager.h"
+#include "BWCompactFilterSync.h"
+#include "BWCompactBlockFilter.h"
 #include "BRBloomFilter.h"
 #include "BRSet.h"
 #include "BRArray.h"
@@ -169,6 +171,31 @@ typedef struct {
     size_t txCount;
 } BRPrivacyBlockRecord;
 
+// compact filter sync phases, see _BWPeerManagerCompactFilterProgress()
+typedef enum {
+    BW_CF_IDLE = 0,     // waiting for headers to sync to the download peer's tip
+    BW_CF_CHECKPOINTS,  // collecting getcfcheckpt replies from every connected compact filter peer
+    BW_CF_INTERVALS,    // fetching checkpointed 1000-block cfheaders intervals, one peer each
+    BW_CF_RECENT,       // fetching cfheaders past the last checkpoint from at least 2 peers
+    BW_CF_SYNCED,       // filter headers verified to the header tip
+    BW_CF_RESOLVE       // peers disagreed, resolving at one height
+} BWCfPhase;
+
+// what the multi-peer cfheaders request in cfResponses is for
+typedef enum {
+    BW_CF_REQUEST_NONE = 0,
+    BW_CF_REQUEST_RECENT,   // headers past the last checkpoint
+    BW_CF_REQUEST_DISPUTE   // the first interval where peers' checkpoints differ
+} BWCfRequest;
+
+typedef struct {
+    BRPeer *peer;
+    UInt256 *hashes; // cfcheckpt headers, or cfheaders filter hashes, malloc'd
+    size_t count;
+    UInt256 prev;    // cfheaders previous filter header
+    int answered;
+} BWCfResponse;
+
 struct BRPeerManagerStruct {
     const BRChainParams *params;
     BRWallet *wallet;
@@ -177,6 +204,34 @@ struct BRPeerManagerStruct {
     BRPeer *apiPeers; // preferred peers, see BRPeerManagerSetApiPeers(), flags is non-zero once a peer has failed
     BRPeer *cfApiPeers; // preferred compact filter peers, see BWPeerManagerSetCompactFilterApiPeers(), flags as above
     BWSyncMode syncMode; // see BWPeerManagerSetSyncMode()
+
+    // compact filter (BIP157) sync, see _BWPeerManagerCompactFilterProgress(). called with lock held throughout
+    BRMerkleBlock **cfHeaders;     // headers past lastBlock in height order, not yet checked for wallet tx, owned
+    BRMerkleBlock **cfFork;        // a competing branch off cfHeaders or lastBlock, owned
+    BRPeer *bannedPeers;           // peers that served bad compact filter data, skipped for the session
+    int cfPhase;                   // BWCfPhase
+    BWCfResponse *cfCheckptResponses; // cfcheckpt replies for the checkpoint phase
+    UInt256 cfCheckptStop;         // stop hash the checkpoints were requested to
+    uint32_t cfCheckptHeight;      // height of the last agreed checkpoint, 0 if not agreed yet
+    UInt256 *cfCheckpoints;        // agreed checkpoints, [i] is the filter header at height (i + 1)*1000
+    UInt256 *cfFilterHeaders;      // verified filter header chain, [0] is the filter header at height cfFilterBase
+    uint32_t cfFilterBase;
+    UInt256 **cfIntervals;         // checkpointed intervals' filter hashes, NULL until verified
+    BRPeer **cfIntervalPeers;      // peer each interval is requested from, NULL if unassigned
+    uint32_t cfIntervalFirst;      // interval index of cfIntervals[0], interval k covers k*1000 + 1 to (k + 1)*1000
+    int cfRequest;                 // BWCfRequest, the multi-peer cfheaders request in cfResponses
+    BWCfResponse *cfResponses;     // replies to the current multi-peer cfheaders request
+    uint32_t cfRequestStart;       // start height of that request
+    UInt256 cfRequestStop;         // stop hash of that request
+    uint32_t cfRequestStopHeight;
+    uint32_t cfResolveHeight;      // height being resolved after peers disagreed, 0 if none
+    UInt256 cfResolveBlockHash;
+    BWCfResponse *cfResolve;       // per peer: hashes[0] is the filter hash it claimed, answered once checked
+    uint8_t **cfResolveFilters;    // filter each cfResolve peer sent, NULL until received
+    size_t *cfResolveFilterLens;
+    BRPeer *cfResolveBlockPeer;    // peer the disputed block was requested from, NULL if not requested
+    int cfResolveFrom;             // BWCfRequest the resolution came from
+    const char *cfWarning;         // integrity warning to send once the lock is released
     int backupPeersAdded; // true if hardcoded backup peers were added to peers since it was last cleared
     char downloadPeerName[INET6_ADDRSTRLEN + 6];
     uint32_t earliestKeyTime, syncStartHeight, filterUpdateHeight, estimatedHeight;
@@ -1267,6 +1322,923 @@ static void _BRPeerManagerStopPrivacyShield(BRPeerManager *manager)
     pthread_mutex_unlock(&manager->privacyLock);
 }
 
+// ---- compact filter (BIP157) sync ----
+//
+// Past the bloom cutoff (earliestKeyTime minus one week) the main chain in manager->blocks only holds blocks checked
+// for wallet transactions. In compact filter mode, headers past the cutoff wait in manager->cfHeaders until their
+// filters are checked. Before any filter is trusted, its filter header is verified (following ltcsuite/neutrino):
+//   1. checkpoints: getcfcheckpt from every connected compact filter peer, checked against the hardcoded filter
+//      checkpoints in BRChainParams. peers that disagree are resolved (see 5 below)
+//   2. intervals: each 1000-block interval from the one before the first unchecked block up to the last checkpoint
+//      is fetched from one peer, and must chain from the checkpoint before it to the checkpoint at its end
+//   3. recent: filter headers past the last checkpoint have no checkpoint, so they're fetched from at least 2 peers,
+//      which must agree, and again for each new block at the tip
+//   4. synced: filter headers are verified to the header tip
+//   5. resolve: where peers' filter hashes differ, each peer's filter is fetched and must hash to what it claimed,
+//      then the block is fetched and a filter missing any of its output scripts is wrong. if that doesn't settle it,
+//      a strict majority does. peers found serving bad data are banned for the session
+// Everything here is called with manager->lock held.
+
+#define BW_CF_RECENT_PEERS_MIN 2 // filter headers past the last checkpoint need this many peers to agree
+#define BW_CF_RECENT_PEERS_MAX 3
+
+static uint32_t _BWCfIntervalStart(uint32_t k);
+static void _BRPeerManagerNotifyIntegrityWarning(BRPeerManager *manager, const char *warning);
+
+static void _BWCfResponsesFree(BWCfResponse **responses)
+{
+    for (size_t i = array_count(*responses); i > 0; i--) free((*responses)[i - 1].hashes);
+    array_clear(*responses);
+}
+
+static void _BWCfResolveClear(BRPeerManager *manager)
+{
+    for (size_t i = array_count(manager->cfResolveFilters); i > 0; i--) free(manager->cfResolveFilters[i - 1]);
+    array_clear(manager->cfResolveFilters);
+    array_clear(manager->cfResolveFilterLens);
+    _BWCfResponsesFree(&manager->cfResolve);
+    manager->cfResolveHeight = 0;
+    manager->cfResolveBlockPeer = NULL;
+}
+
+static void _BWCfIntervalsClear(BRPeerManager *manager)
+{
+    for (size_t i = array_count(manager->cfIntervals); i > 0; i--) free(manager->cfIntervals[i - 1]);
+    array_clear(manager->cfIntervals);
+    array_clear(manager->cfIntervalPeers);
+}
+
+// forgets everything verified, keeps the pending headers. the next progress call starts again from checkpoints
+static void _BWCfRestart(BRPeerManager *manager)
+{
+    _BWCfResponsesFree(&manager->cfCheckptResponses);
+    _BWCfResponsesFree(&manager->cfResponses);
+    _BWCfResolveClear(manager);
+    _BWCfIntervalsClear(manager);
+    array_clear(manager->cfCheckpoints);
+    array_clear(manager->cfFilterHeaders);
+    manager->cfCheckptHeight = 0;
+    manager->cfFilterBase = 0;
+    manager->cfRequest = BW_CF_REQUEST_NONE;
+    manager->cfPhase = BW_CF_IDLE;
+}
+
+// drops all compact filter sync state, used when compact filters stop being used or the chain is rescanned
+static void _BWPeerManagerCompactFilterReset(BRPeerManager *manager)
+{
+    _BWCfRestart(manager);
+    for (size_t i = array_count(manager->cfHeaders); i > 0; i--) BRMerkleBlockFree(manager->cfHeaders[i - 1]);
+    array_clear(manager->cfHeaders);
+    for (size_t i = array_count(manager->cfFork); i > 0; i--) BRMerkleBlockFree(manager->cfFork[i - 1]);
+    array_clear(manager->cfFork);
+}
+
+static BRMerkleBlock *_BWCfTip(BRPeerManager *manager)
+{
+    size_t n = array_count(manager->cfHeaders);
+
+    return (n > 0) ? manager->cfHeaders[n - 1] : manager->lastBlock;
+}
+
+// main chain block or pending header at height, or NULL if it isn't known
+static BRMerkleBlock *_BWCfBlockAtHeight(BRPeerManager *manager, uint32_t height)
+{
+    size_t n = array_count(manager->cfHeaders);
+    BRMerkleBlock *b;
+
+    if (n > 0 && height >= manager->cfHeaders[0]->height && height <= manager->cfHeaders[n - 1]->height) {
+        return manager->cfHeaders[height - manager->cfHeaders[0]->height];
+    }
+
+    for (b = manager->lastBlock; b && b->height > height; b = BRSetGet(manager->blocks, &b->prevBlock));
+    return (b && b->height == height) ? b : NULL;
+}
+
+static uint32_t _BWCfFilterTip(BRPeerManager *manager)
+{
+    size_t n = array_count(manager->cfFilterHeaders);
+
+    return (n > 0) ? manager->cfFilterBase + (uint32_t)n - 1 : 0;
+}
+
+static int _BWPeerManagerIsBanned(BRPeerManager *manager, const BRPeer *peer)
+{
+    for (size_t i = array_count(manager->bannedPeers); i > 0; i--) {
+        if (UInt128Eq(manager->bannedPeers[i - 1].address, peer->address)) return 1;
+    }
+
+    return 0;
+}
+
+// connected compact filter peers that aren't banned, up to max
+static size_t _BWCfPeers(BRPeerManager *manager, BRPeer *peers[], size_t max)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < array_count(manager->connectedPeers) && n < max; i++) {
+        BRPeer *p = manager->connectedPeers[i];
+
+        if (BRPeerConnectStatus(p) != BRPeerStatusConnected || ! BWPeerCompactFilterMode(p)) continue;
+        if ((p->services & BW_SERVICES_NODE_COMPACT_FILTERS) == 0 || _BWPeerManagerIsBanned(manager, p)) continue;
+        peers[n++] = p;
+    }
+
+    return n;
+}
+
+static BWCfResponse *_BWCfFindResponse(BWCfResponse *responses, const BRPeer *peer)
+{
+    for (size_t i = array_count(responses); i > 0; i--) if (responses[i - 1].peer == peer) return &responses[i - 1];
+    return NULL;
+}
+
+static void _BWCfRemoveResponse(BWCfResponse **responses, const BRPeer *peer)
+{
+    for (size_t i = array_count(*responses); i > 0; i--) {
+        if ((*responses)[i - 1].peer != peer) continue;
+        free((*responses)[i - 1].hashes);
+        array_rm(*responses, i - 1);
+    }
+}
+
+// true if a compact filter reply is still expected from peer
+static int _BWCfAwaiting(BRPeerManager *manager, const BRPeer *peer)
+{
+    BWCfResponse *r;
+
+    if ((r = _BWCfFindResponse(manager->cfCheckptResponses, peer)) && ! r->answered) return 1;
+    if ((r = _BWCfFindResponse(manager->cfResponses, peer)) && ! r->answered) return 1;
+    if ((r = _BWCfFindResponse(manager->cfResolve, peer)) && ! r->answered) return 1;
+    if (manager->cfResolveBlockPeer == peer) return 1;
+    for (size_t i = array_count(manager->cfIntervalPeers); i > 0; i--) {
+        if (manager->cfIntervalPeers[i - 1] == peer && ! manager->cfIntervals[i - 1]) return 1;
+    }
+
+    return 0;
+}
+
+// cancels the download peer's sync timeout once there's nothing left to fetch, unless a tx publish is waiting on it
+// (publishes use the same timeout, see _BRPeerManagerSyncStopped())
+static void _BWCfCancelSyncTimeout(BRPeerManager *manager)
+{
+    if (! manager->downloadPeer || _BWCfAwaiting(manager, manager->downloadPeer)) return;
+
+    for (size_t i = array_count(manager->publishedTx); i > 0; i--) {
+        if (manager->publishedTx[i - 1].callback != NULL) return;
+    }
+
+    BRPeerScheduleDisconnect(manager->downloadPeer, -1);
+}
+
+static void _BWCfExpectReply(BRPeer *peer)
+{
+    BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT); // a peer that doesn't reply is replaced
+}
+
+static void _BWCfGotReply(BRPeerManager *manager, BRPeer *peer)
+{
+    // a valid reply is sync progress. compact filter sync doesn't advance lastBlock until filters are checked, so
+    // this is where connect failures (mostly nodes dropping idle connections) stop counting towards "sync failed"
+    manager->connectFailureCount = 0;
+
+    if (_BWCfAwaiting(manager, peer)) BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT);
+    else if (peer == manager->downloadPeer && manager->cfPhase != BW_CF_SYNCED) {
+        BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT); // still syncing
+    }
+    else BRPeerScheduleDisconnect(peer, -1);
+}
+
+// removes peer from every compact filter request, called when it disconnects or is banned
+static void _BWCfPeerGone(BRPeerManager *manager, BRPeer *peer)
+{
+    _BWCfRemoveResponse(&manager->cfCheckptResponses, peer);
+    _BWCfRemoveResponse(&manager->cfResponses, peer);
+
+    for (size_t i = array_count(manager->cfResolve); i > 0; i--) {
+        if (manager->cfResolve[i - 1].peer != peer) continue;
+        free(manager->cfResolve[i - 1].hashes);
+        free(manager->cfResolveFilters[i - 1]);
+        array_rm(manager->cfResolve, i - 1);
+        array_rm(manager->cfResolveFilters, i - 1);
+        array_rm(manager->cfResolveFilterLens, i - 1);
+    }
+
+    for (size_t i = array_count(manager->cfIntervalPeers); i > 0; i--) {
+        if (manager->cfIntervalPeers[i - 1] == peer && ! manager->cfIntervals[i - 1]) {
+            manager->cfIntervalPeers[i - 1] = NULL;
+        }
+    }
+
+    if (manager->cfResolveBlockPeer == peer) manager->cfResolveBlockPeer = NULL; // ask another peer for the block
+}
+
+// bans a peer that served bad compact filter data: for the session, so it isn't reconnected even after the peer list
+// is refreshed from dns (_BRPeerManagerPeerMisbehavin() clears it after 10 misbehaving peers)
+static void _BWPeerManagerCompactFilterPeerBanned(BRPeerManager *manager, BRPeer *peer, const char *reason)
+{
+    peer_log(peer, "banned for the session: %s", reason);
+    if (! _BWPeerManagerIsBanned(manager, peer)) array_add(manager->bannedPeers, *peer);
+    _BWCfPeerGone(manager, peer);
+    _BRPeerManagerPeerMisbehavin(manager, peer);
+}
+
+// ---- checkpoints ----
+
+static void _BWCfRequestCheckpoints(BRPeerManager *manager)
+{
+    BRPeer *peers[PEER_MAX_CONNECTIONS];
+    size_t n = _BWCfPeers(manager, peers, PEER_MAX_CONNECTIONS);
+    BRMerkleBlock *tip = _BWCfTip(manager), *stop;
+    uint32_t stopHeight = tip->height - tip->height % BW_FILTER_CHECKPOINT_INTERVAL;
+
+    if (n == 0 || stopHeight == 0 || ! (stop = _BWCfBlockAtHeight(manager, stopHeight))) return;
+    _BWCfRestart(manager);
+    manager->cfCheckptStop = stop->blockHash;
+    manager->cfPhase = BW_CF_CHECKPOINTS;
+
+    for (size_t i = 0; i < n; i++) {
+        BWCfResponse r = { peers[i], NULL, 0, UINT256_ZERO, 0 };
+
+        array_add(manager->cfCheckptResponses, r);
+        BWPeerSendGetcfcheckpt(peers[i], manager->cfCheckptStop);
+        _BWCfExpectReply(peers[i]);
+    }
+
+    manager_log("compact filters: requested checkpoints to height %"PRIu32" from %zu peer(s)", stopHeight, n);
+}
+
+static void _BWCfStartResolve(BRPeerManager *manager, uint32_t height, BWCfResponse responses[], size_t count,
+                              size_t index, int from);
+
+// first index where the remaining peers' checkpoints differ, after dropping peers that contradict the hardcoded ones
+static void _BWCfEvaluateCheckpoints(BRPeerManager *manager)
+{
+    size_t n = array_count(manager->cfCheckptResponses), expected, diff;
+
+    for (size_t i = n; i > 0; i--) if (! manager->cfCheckptResponses[i - 1].answered) return;
+    if (n == 0) { manager->cfPhase = BW_CF_IDLE; return; } // every peer went away, start again
+
+    BRMerkleBlock *stop = BRSetGet(manager->blocks, &manager->cfCheckptStop);
+    size_t t = array_count(manager->cfHeaders);
+
+    for (size_t i = 0; ! stop && i < t; i++) {
+        if (UInt256Eq(manager->cfHeaders[i]->blockHash, manager->cfCheckptStop)) stop = manager->cfHeaders[i];
+    }
+
+    if (! stop) { manager->cfPhase = BW_CF_IDLE; return; } // stop block left the chain, ask again
+    expected = stop->height/BW_FILTER_CHECKPOINT_INTERVAL;
+
+    for (size_t i = array_count(manager->cfCheckptResponses); i > 0; i--) {
+        BWCfResponse *r = &manager->cfCheckptResponses[i - 1];
+        size_t bad = BWFilterCheckpointsContradiction(manager->params->filterCheckpoints,
+                                                      manager->params->filterCheckpointsCount, r->hashes, r->count);
+
+        if (r->count != expected) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, r->peer, "wrong number of filter checkpoints");
+        }
+        else if (bad != SIZE_MAX) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, r->peer, "filter checkpoint contradicts hardcoded one");
+        }
+    }
+
+    n = array_count(manager->cfCheckptResponses);
+    if (n == 0) { manager->cfPhase = BW_CF_IDLE; return; }
+
+    const UInt256 *lists[n];
+    size_t counts[n];
+
+    for (size_t i = 0; i < n; i++) lists[i] = manager->cfCheckptResponses[i].hashes, counts[i] = expected;
+    diff = BWFilterListsFirstDifference(lists, counts, n);
+
+    if (diff == SIZE_MAX) { // agreed
+        array_clear(manager->cfCheckpoints);
+        array_add_array(manager->cfCheckpoints, manager->cfCheckptResponses[0].hashes, expected);
+        manager->cfCheckptHeight = (uint32_t)(expected*BW_FILTER_CHECKPOINT_INTERVAL);
+        _BWCfResponsesFree(&manager->cfCheckptResponses);
+        manager->cfPhase = BW_CF_INTERVALS;
+        manager_log("compact filters: %zu peer(s) agree on %zu filter checkpoints", n, expected);
+        return;
+    }
+
+    // peers disagree at checkpoint diff: get that interval's filter hashes from each, every peer's must chain from
+    // the agreed checkpoint before it to its own checkpoint at the end
+    uint32_t start = _BWCfIntervalStart((uint32_t)diff);
+    BRMerkleBlock *end = _BWCfBlockAtHeight(manager, (uint32_t)((diff + 1)*BW_FILTER_CHECKPOINT_INTERVAL));
+
+    manager_log("compact filters: peers disagree at filter checkpoint %zu, checking that interval", diff);
+    if (! end) { manager->cfPhase = BW_CF_IDLE; return; }
+    _BWCfResponsesFree(&manager->cfResponses);
+    manager->cfRequest = BW_CF_REQUEST_DISPUTE;
+    manager->cfRequestStart = start;
+    manager->cfRequestStop = end->blockHash;
+
+    for (size_t i = 0; i < n; i++) {
+        BWCfResponse r = { manager->cfCheckptResponses[i].peer, NULL, 0, UINT256_ZERO, 0 };
+
+        array_add(manager->cfResponses, r);
+        BWPeerSendGetcfheaders(r.peer, start, end->blockHash);
+        _BWCfExpectReply(r.peer);
+    }
+}
+
+// ---- verified filter header chain ----
+
+static void _BWCfAppendFilterHeaders(BRPeerManager *manager, UInt256 prev, const UInt256 hashes[], size_t count)
+{
+    UInt256 headers[count ? count : 1];
+
+    BWFilterHeadersFromHashes(prev, hashes, count, headers);
+    array_add_array(manager->cfFilterHeaders, headers, count);
+}
+
+// interval k covers heights k*1000 + 1 to (k + 1)*1000 and ends at checkpoint k. interval 0 also covers height 0, so
+// it starts there, with a previous filter header of zero, and has 1001 filter hashes
+static uint32_t _BWCfIntervalStart(uint32_t k) { return (k == 0) ? 0 : k*BW_FILTER_CHECKPOINT_INTERVAL + 1; }
+static size_t _BWCfIntervalLength(uint32_t k) { return BW_FILTER_CHECKPOINT_INTERVAL + ((k == 0) ? 1 : 0); }
+
+static UInt256 _BWCfIntervalPrev(BRPeerManager *manager, uint32_t k)
+{
+    return (k == 0) ? UINT256_ZERO : manager->cfCheckpoints[k - 1];
+}
+
+// starts the checkpointed intervals from the one holding the filter header of lastBlock, the block before the first
+// unchecked one: filter headers start at the checkpoint at or below lastBlock, or at height 0
+static void _BWCfStartIntervals(BRPeerManager *manager)
+{
+    uint32_t first = manager->lastBlock->height/BW_FILTER_CHECKPOINT_INTERVAL,
+             last = manager->cfCheckptHeight/BW_FILTER_CHECKPOINT_INTERVAL; // intervals first to last - 1
+
+    if (first > last) first = last; // lastBlock is past the last checkpoint, recent headers start there
+    _BWCfIntervalsClear(manager);
+    array_clear(manager->cfFilterHeaders);
+    manager->cfIntervalFirst = first;
+    manager->cfFilterBase = first*BW_FILTER_CHECKPOINT_INTERVAL;
+    if (first > 0) array_add(manager->cfFilterHeaders, manager->cfCheckpoints[first - 1]); // else interval 0 starts it
+
+    for (uint32_t k = first; k < last; k++) {
+        array_add(manager->cfIntervals, (UInt256 *)NULL);
+        array_add(manager->cfIntervalPeers, (BRPeer *)NULL);
+    }
+
+    manager_log("compact filters: fetching %"PRIu32" checkpointed filter header interval(s) from height %"PRIu32,
+                last - first, manager->cfFilterBase);
+}
+
+static void _BWCfRequestIntervals(BRPeerManager *manager)
+{
+    BRPeer *peers[PEER_MAX_CONNECTIONS];
+    size_t n = _BWCfPeers(manager, peers, PEER_MAX_CONNECTIONS);
+
+    for (size_t p = 0; p < n; p++) {
+        int busy = 0;
+
+        for (size_t i = array_count(manager->cfIntervalPeers); ! busy && i > 0; i--) {
+            busy = (manager->cfIntervalPeers[i - 1] == peers[p] && ! manager->cfIntervals[i - 1]);
+        }
+
+        for (size_t i = 0; ! busy && i < array_count(manager->cfIntervals); i++) {
+            uint32_t k = manager->cfIntervalFirst + (uint32_t)i;
+            BRMerkleBlock *end;
+
+            if (manager->cfIntervals[i] || manager->cfIntervalPeers[i]) continue;
+            end = _BWCfBlockAtHeight(manager, (k + 1)*BW_FILTER_CHECKPOINT_INTERVAL);
+            if (! end) { _BWCfRestart(manager); return; } // the chain changed under the checkpoints
+            manager->cfIntervalPeers[i] = peers[p];
+            BWPeerSendGetcfheaders(peers[p], _BWCfIntervalStart(k), end->blockHash);
+            _BWCfExpectReply(peers[p]);
+            busy = 1;
+        }
+    }
+}
+
+// appends verified intervals in order, returns true once all of them are in the chain
+static int _BWCfAppendIntervals(BRPeerManager *manager)
+{
+    while (array_count(manager->cfIntervals) > 0 && manager->cfIntervals[0]) {
+        size_t n = array_count(manager->cfFilterHeaders);
+        uint32_t k = manager->cfIntervalFirst;
+
+        _BWCfAppendFilterHeaders(manager, (n > 0) ? manager->cfFilterHeaders[n - 1] : UINT256_ZERO,
+                                 manager->cfIntervals[0], _BWCfIntervalLength(k));
+        free(manager->cfIntervals[0]);
+        array_rm(manager->cfIntervals, 0);
+        array_rm(manager->cfIntervalPeers, 0);
+        manager->cfIntervalFirst++;
+    }
+
+    return (array_count(manager->cfIntervals) == 0);
+}
+
+// ---- recent filter headers, past the last checkpoint ----
+
+static void _BWCfRequestRecent(BRPeerManager *manager)
+{
+    BRPeer *peers[BW_CF_RECENT_PEERS_MAX];
+    size_t n = _BWCfPeers(manager, peers, BW_CF_RECENT_PEERS_MAX);
+    uint32_t start = _BWCfFilterTip(manager) + 1, stopHeight = _BWCfTip(manager)->height;
+    BRMerkleBlock *stop;
+
+    if (start > stopHeight) return;
+    if (n < BW_CF_RECENT_PEERS_MIN) return; // wait for another compact filter peer, progress runs when one connects
+    if (stopHeight - start + 1 > BW_MAX_CFHEADERS_REQUEST) stopHeight = start + BW_MAX_CFHEADERS_REQUEST - 1;
+    if (! (stop = _BWCfBlockAtHeight(manager, stopHeight))) return;
+    _BWCfResponsesFree(&manager->cfResponses);
+    manager->cfRequest = BW_CF_REQUEST_RECENT;
+    manager->cfRequestStart = start;
+    manager->cfRequestStop = stop->blockHash;
+    manager->cfRequestStopHeight = stopHeight;
+
+    for (size_t i = 0; i < n; i++) {
+        BWCfResponse r = { peers[i], NULL, 0, UINT256_ZERO, 0 };
+
+        array_add(manager->cfResponses, r);
+        BWPeerSendGetcfheaders(peers[i], start, stop->blockHash);
+        _BWCfExpectReply(peers[i]);
+    }
+}
+
+// evaluates the recent request once every asked peer answered
+static void _BWCfEvaluateRecent(BRPeerManager *manager)
+{
+    size_t n = array_count(manager->cfResponses), count, diff;
+    UInt256 tip;
+
+    for (size_t i = n; i > 0; i--) if (! manager->cfResponses[i - 1].answered) return;
+    count = manager->cfRequestStopHeight - manager->cfRequestStart + 1;
+    tip = manager->cfFilterHeaders[array_count(manager->cfFilterHeaders) - 1];
+
+    for (size_t i = n; i > 0; i--) { // each reply must continue the verified chain, with a hash per block
+        BWCfResponse *r = &manager->cfResponses[i - 1];
+
+        if (! UInt256Eq(r->prev, tip)) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, r->peer, "cfheaders don't continue the filter header chain");
+        }
+        else if (r->count != count) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, r->peer, "wrong number of cfheaders");
+        }
+    }
+
+    n = array_count(manager->cfResponses);
+
+    if (n < BW_CF_RECENT_PEERS_MIN) { // not enough agreement possible, ask again with whoever is connected
+        _BWCfResponsesFree(&manager->cfResponses);
+        manager->cfRequest = BW_CF_REQUEST_NONE;
+        return;
+    }
+
+    const UInt256 *lists[n];
+    size_t counts[n];
+
+    for (size_t i = 0; i < n; i++) lists[i] = manager->cfResponses[i].hashes, counts[i] = count;
+    diff = BWFilterListsFirstDifference(lists, counts, n);
+
+    if (diff != SIZE_MAX) {
+        manager_log("compact filters: peers disagree on the filter hash at height %"PRIu32,
+                    manager->cfRequestStart + (uint32_t)diff);
+        _BWCfStartResolve(manager, manager->cfRequestStart + (uint32_t)diff, manager->cfResponses, n, diff,
+                          BW_CF_REQUEST_RECENT);
+        return;
+    }
+
+    _BWCfAppendFilterHeaders(manager, tip, manager->cfResponses[0].hashes, count);
+    _BWCfResponsesFree(&manager->cfResponses);
+    manager->cfRequest = BW_CF_REQUEST_NONE;
+}
+
+// ---- disagreement resolution at one height ----
+
+static void _BWCfStartResolve(BRPeerManager *manager, uint32_t height, BWCfResponse responses[], size_t count,
+                              size_t index, int from)
+{
+    BRMerkleBlock *block = _BWCfBlockAtHeight(manager, height);
+
+    _BWCfResolveClear(manager);
+    if (! block) { _BWCfRestart(manager); return; }
+    manager->cfResolveHeight = height;
+    manager->cfResolveBlockHash = block->blockHash;
+    manager->cfResolveFrom = from;
+    manager->cfPhase = BW_CF_RESOLVE;
+
+    for (size_t i = 0; i < count; i++) {
+        BWCfResponse r = { responses[i].peer, malloc(sizeof(UInt256)), 1, UINT256_ZERO, 0 };
+
+        assert(r.hashes != NULL);
+        r.hashes[0] = (index < responses[i].count) ? responses[i].hashes[index] : UINT256_ZERO;
+        array_add(manager->cfResolve, r);
+        array_add(manager->cfResolveFilters, (uint8_t *)NULL);
+        array_add(manager->cfResolveFilterLens, (size_t)0);
+        BWPeerSendGetcfilters(r.peer, height, block->blockHash);
+        _BWCfExpectReply(r.peer);
+    }
+}
+
+// bans every resolve peer whose claimed filter hash isn't winner, then goes back to where the dispute came from
+static void _BWCfFinishResolve(BRPeerManager *manager, UInt256 winner)
+{
+    for (size_t i = array_count(manager->cfResolve); i > 0; i--) {
+        if (UInt256Eq(manager->cfResolve[i - 1].hashes[0], winner)) continue;
+        _BWPeerManagerCompactFilterPeerBanned(manager, manager->cfResolve[i - 1].peer, "served a wrong filter");
+    }
+
+    _BWCfResolveClear(manager);
+    // the dispute's other replies came from banned peers or agree now, ask again with the peers that are left
+    _BWCfResponsesFree(&manager->cfResponses);
+    manager->cfRequest = BW_CF_REQUEST_NONE;
+
+    if (manager->cfResolveFrom == BW_CF_REQUEST_DISPUTE) _BWCfRestart(manager); // checkpoints again, without them
+    else manager->cfPhase = BW_CF_RECENT;
+}
+
+static void _BWCfEvaluateResolve(BRPeerManager *manager, BWFullBlock *block)
+{
+    size_t n = array_count(manager->cfResolve), majority;
+    int agree = 1;
+
+    for (size_t i = n; i > 0; i--) if (! manager->cfResolve[i - 1].answered) return;
+    if (n == 0) { _BWCfRestart(manager); return; }
+
+    for (size_t i = 1; i < n; i++) agree &= UInt256Eq(manager->cfResolve[i].hashes[0], manager->cfResolve[0].hashes[0]);
+    if (agree) { _BWCfFinishResolve(manager, manager->cfResolve[0].hashes[0]); return; } // the others were banned
+
+    if (! block) { // the filters match their hashes, check them against the block
+        if (! manager->cfResolveBlockPeer) {
+            manager->cfResolveBlockPeer = manager->cfResolve[0].peer;
+            BWPeerSendGetFullBlocks(manager->cfResolveBlockPeer, &manager->cfResolveBlockHash, 1);
+            _BWCfExpectReply(manager->cfResolveBlockPeer);
+        }
+
+        return;
+    }
+
+    for (size_t i = n; i > 0; i--) {
+        if (BWFilterMissesBlockScripts(manager->cfResolveFilters[i - 1], manager->cfResolveFilterLens[i - 1],
+                                       block) != 0) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, manager->cfResolve[i - 1].peer,
+                                                  "filter is missing a script from its block");
+        }
+    }
+
+    n = array_count(manager->cfResolve);
+    if (n == 0) { _BWCfRestart(manager); return; }
+
+    UInt256 claims[n];
+
+    for (size_t i = 0; i < n; i++) claims[i] = manager->cfResolve[i].hashes[0];
+    majority = BWStrictMajority(claims, n);
+
+    if (majority == SIZE_MAX) { // no way to tell, wait for more compact filter peers
+        manager->cfWarning = "compact filters: peers serve conflicting filters, waiting for more peers";
+        manager_log("%s", manager->cfWarning);
+        _BWCfRestart(manager);
+        return;
+    }
+
+    _BWCfFinishResolve(manager, claims[majority]);
+}
+
+// evaluates the disputed checkpoint interval once every asked peer answered: each peer's filter hashes must chain
+// from the agreed checkpoint before the interval to its own checkpoint at the end of it
+static void _BWCfEvaluateDispute(BRPeerManager *manager)
+{
+    size_t index = (manager->cfRequestStart == 0) ? 0 : (manager->cfRequestStart - 1)/BW_FILTER_CHECKPOINT_INTERVAL,
+           n, diff;
+    UInt256 prev;
+
+    for (size_t i = array_count(manager->cfResponses); i > 0; i--) if (! manager->cfResponses[i - 1].answered) return;
+    if (array_count(manager->cfCheckptResponses) == 0) { _BWCfRestart(manager); return; }
+    prev = (index > 0) ? manager->cfCheckptResponses[0].hashes[index - 1] : UINT256_ZERO;
+
+    for (size_t i = array_count(manager->cfResponses); i > 0; i--) {
+        BWCfResponse *d = &manager->cfResponses[i - 1];
+        BWCfResponse *c = _BWCfFindResponse(manager->cfCheckptResponses, d->peer);
+        size_t len = _BWCfIntervalLength((uint32_t)index);
+        UInt256 headers[len];
+
+        if (c && d->count == len && UInt256Eq(d->prev, prev)) {
+            BWFilterHeadersFromHashes(d->prev, d->hashes, d->count, headers);
+            if (UInt256Eq(headers[len - 1], c->hashes[index])) continue;
+        }
+
+        _BWPeerManagerCompactFilterPeerBanned(manager, d->peer, "cfheaders don't match its own filter checkpoints");
+    }
+
+    n = array_count(manager->cfResponses);
+
+    const UInt256 *lists[n ? n : 1];
+    size_t counts[n ? n : 1];
+
+    for (size_t i = 0; i < n; i++) lists[i] = manager->cfResponses[i].hashes, counts[i] = manager->cfResponses[i].count;
+    diff = BWFilterListsFirstDifference(lists, counts, n);
+
+    if (n == 0 || diff == SIZE_MAX) { // the dishonest peers were caught by their own checkpoints, start again
+        _BWCfRestart(manager);
+        return;
+    }
+
+    _BWCfStartResolve(manager, manager->cfRequestStart + (uint32_t)diff, manager->cfResponses, n, diff,
+                      BW_CF_REQUEST_DISPUTE);
+}
+
+// ---- driver ----
+
+static int _BWCfHeadersSynced(BRPeerManager *manager)
+{
+    return (manager->downloadPeer && _BWCfTip(manager)->height >= BRPeerLastBlock(manager->downloadPeer));
+}
+
+// advances compact filter sync as far as it can, called whenever headers, replies or peers change
+static void _BWPeerManagerCompactFilterProgress(BRPeerManager *manager)
+{
+    if (! _BWPeerManagerCompactFilterActive(manager)) return;
+
+    switch (manager->cfPhase) {
+        case BW_CF_IDLE:
+            if (_BWCfHeadersSynced(manager)) _BWCfRequestCheckpoints(manager);
+            break;
+
+        case BW_CF_CHECKPOINTS:
+            if (manager->cfRequest == BW_CF_REQUEST_NONE) _BWCfEvaluateCheckpoints(manager);
+            if (manager->cfPhase != BW_CF_INTERVALS) break;
+            _BWCfStartIntervals(manager);
+            // fall through
+
+        case BW_CF_INTERVALS:
+            if (manager->cfPhase != BW_CF_INTERVALS) break;
+
+            if (_BWCfAppendIntervals(manager)) {
+                manager->cfPhase = BW_CF_RECENT;
+                manager_log("compact filters: filter headers verified to the last checkpoint, height %"PRIu32,
+                            _BWCfFilterTip(manager));
+            }
+            else {
+                _BWCfRequestIntervals(manager);
+                break;
+            }
+            // fall through
+
+        case BW_CF_RECENT:
+        case BW_CF_SYNCED:
+            if (manager->cfRequest == BW_CF_REQUEST_NONE && _BWCfFilterTip(manager) < _BWCfTip(manager)->height) {
+                manager->cfPhase = BW_CF_RECENT;
+                _BWCfRequestRecent(manager);
+            }
+            else if (manager->cfRequest == BW_CF_REQUEST_NONE) {
+                if (manager->cfPhase == BW_CF_RECENT) {
+                    manager_log("compact filters: filter headers verified to the header tip, height %"PRIu32,
+                                _BWCfFilterTip(manager));
+                }
+
+                manager->cfPhase = BW_CF_SYNCED;
+                _BWCfCancelSyncTimeout(manager); // nothing more to download until filter matching lands
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+// a reorg inside the pending headers, at the block at height forkHeight: verified filter headers above it are no
+// longer for the main chain
+static void _BWCfRollback(BRPeerManager *manager, uint32_t forkHeight)
+{
+    if (forkHeight < manager->cfCheckptHeight) { _BWCfRestart(manager); return; } // checkpoints left the chain
+    if (array_count(manager->cfFilterHeaders) > 0 && _BWCfFilterTip(manager) > forkHeight) {
+        array_set_count(manager->cfFilterHeaders, forkHeight - manager->cfFilterBase + 1);
+    }
+
+    _BWCfResponsesFree(&manager->cfResponses);
+    _BWCfResolveClear(manager);
+    manager->cfRequest = BW_CF_REQUEST_NONE;
+    if (manager->cfPhase == BW_CF_SYNCED || manager->cfPhase == BW_CF_RESOLVE) manager->cfPhase = BW_CF_RECENT;
+}
+
+// adds a header past the bloom cutoff to the pending headers, taking ownership of block. returns true if the pending
+// headers changed
+static int _BWCfAddHeader(BRPeerManager *manager, BRPeer *peer, BRMerkleBlock *block)
+{
+    size_t n = array_count(manager->cfHeaders), f = array_count(manager->cfFork);
+    BRMerkleBlock *tip = _BWCfTip(manager);
+
+    if (UInt256Eq(block->prevBlock, tip->blockHash)) { // extends the tip, the usual case
+        block->height = tip->height + 1;
+        array_add(manager->cfHeaders, block);
+        if (block->height > manager->estimatedHeight) manager->estimatedHeight = block->height;
+        if (peer == manager->downloadPeer) BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT); // reschedule sync timeout
+        return 1;
+    }
+
+    // a header already held, or a competing branch: off an earlier pending header or lastBlock, or extending the
+    // branch already seen. pending headers are searched from the tip, where forks and repeats are
+    BRMerkleBlock *base = NULL, *next = NULL;
+
+    if (f > 0 && UInt256Eq(block->prevBlock, manager->cfFork[f - 1]->blockHash)) base = manager->cfFork[f - 1];
+    else if (UInt256Eq(block->prevBlock, manager->lastBlock->blockHash)) {
+        base = manager->lastBlock, next = (n > 0) ? manager->cfHeaders[0] : NULL;
+    }
+    else for (size_t i = n; i > 0 && ! base; i--) {
+        if (! UInt256Eq(block->prevBlock, manager->cfHeaders[i - 1]->blockHash)) continue;
+        base = manager->cfHeaders[i - 1], next = (i < n) ? manager->cfHeaders[i] : NULL;
+    }
+
+    if (! base) { BRMerkleBlockFree(block); return 0; } // doesn't connect, the peer sends it again after getheaders
+    if (next && UInt256Eq(next->blockHash, block->blockHash)) { BRMerkleBlockFree(block); return 0; } // have it
+
+    for (size_t i = f; i > 0; i--) { // already in the competing branch
+        if (UInt256Eq(manager->cfFork[i - 1]->blockHash, block->blockHash)) { BRMerkleBlockFree(block); return 0; }
+    }
+
+    if (f == 0 || base != manager->cfFork[f - 1]) { // a new branch replaces any earlier one
+        for (size_t i = f; i > 0; i--) BRMerkleBlockFree(manager->cfFork[i - 1]);
+        array_clear(manager->cfFork);
+    }
+
+    block->height = base->height + 1;
+    array_add(manager->cfFork, block);
+    f = array_count(manager->cfFork);
+    if (manager->cfFork[f - 1]->height <= tip->height) return 0; // not taller yet
+
+    // the branch is taller: it becomes the pending chain from its fork point
+    uint32_t forkHeight = manager->cfFork[0]->height - 1;
+
+    peer_log(peer, "compact filters: header chain reorganized at height %"PRIu32", new height %"PRIu32, forkHeight,
+             manager->cfFork[f - 1]->height);
+
+    while (array_count(manager->cfHeaders) > 0 &&
+           manager->cfHeaders[array_count(manager->cfHeaders) - 1]->height > forkHeight) {
+        BRMerkleBlockFree(manager->cfHeaders[array_count(manager->cfHeaders) - 1]);
+        array_rm_last(manager->cfHeaders);
+    }
+
+    array_add_array(manager->cfHeaders, manager->cfFork, f);
+    array_clear(manager->cfFork);
+    if (manager->cfHeaders[array_count(manager->cfHeaders) - 1]->height > manager->estimatedHeight) {
+        manager->estimatedHeight = manager->cfHeaders[array_count(manager->cfHeaders) - 1]->height;
+    }
+
+    _BWCfRollback(manager, forkHeight);
+    return 1;
+}
+
+// re-evaluates any request that was waiting on a peer that just left
+static void _BWCfAfterPeerGone(BRPeerManager *manager)
+{
+    if (manager->cfRequest == BW_CF_REQUEST_RECENT) _BWCfEvaluateRecent(manager);
+    else if (manager->cfRequest == BW_CF_REQUEST_DISPUTE) _BWCfEvaluateDispute(manager);
+    if (manager->cfPhase == BW_CF_RESOLVE) _BWCfEvaluateResolve(manager, NULL);
+    _BWPeerManagerCompactFilterProgress(manager);
+}
+
+// ---- peer callbacks ----
+
+static void _BWCfFlushWarning(BRPeerManager *manager, const char *warning)
+{
+    if (warning) _BRPeerManagerNotifyIntegrityWarning(manager, warning);
+}
+
+static void _peerRelayedCfcheckpt(void *info, UInt256 stopHash, const UInt256 filterHeaders[], size_t count)
+{
+    BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
+    BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
+    BWCfResponse *r;
+    const char *warning;
+
+    pthread_mutex_lock(&manager->lock);
+    r = _BWCfFindResponse(manager->cfCheckptResponses, peer);
+
+    if (manager->cfPhase == BW_CF_CHECKPOINTS && r && ! r->answered && UInt256Eq(stopHash, manager->cfCheckptStop)) {
+        r->hashes = malloc((count ? count : 1)*sizeof(UInt256));
+        assert(r->hashes != NULL);
+        memcpy(r->hashes, filterHeaders, count*sizeof(UInt256));
+        r->count = count;
+        r->answered = 1;
+        _BWCfGotReply(manager, peer);
+        _BWPeerManagerCompactFilterProgress(manager);
+    }
+
+    warning = manager->cfWarning, manager->cfWarning = NULL;
+    pthread_mutex_unlock(&manager->lock);
+    _BWCfFlushWarning(manager, warning);
+}
+
+static void _peerRelayedCfheaders(void *info, UInt256 stopHash, UInt256 prevFilterHeader,
+                                  const UInt256 filterHashes[], size_t count)
+{
+    BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
+    BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
+    BWCfResponse *r;
+    const char *warning;
+
+    pthread_mutex_lock(&manager->lock);
+
+    // a checkpointed interval: must chain from the checkpoint before it to the checkpoint at its end
+    for (size_t i = 0; manager->cfPhase == BW_CF_INTERVALS && i < array_count(manager->cfIntervals); i++) {
+        uint32_t k = manager->cfIntervalFirst + (uint32_t)i;
+        BRMerkleBlock *end;
+        UInt256 headers[BW_FILTER_CHECKPOINT_INTERVAL + 1];
+
+        if (manager->cfIntervalPeers[i] != peer || manager->cfIntervals[i]) continue;
+        end = _BWCfBlockAtHeight(manager, (k + 1)*BW_FILTER_CHECKPOINT_INTERVAL);
+        if (! end || ! UInt256Eq(end->blockHash, stopHash)) continue;
+
+        if (count != _BWCfIntervalLength(k) || ! UInt256Eq(prevFilterHeader, _BWCfIntervalPrev(manager, k))) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, peer, "cfheaders don't start at the filter checkpoint");
+            break;
+        }
+
+        BWFilterHeadersFromHashes(prevFilterHeader, filterHashes, count, headers);
+
+        if (! UInt256Eq(headers[count - 1], manager->cfCheckpoints[k])) {
+            _BWPeerManagerCompactFilterPeerBanned(manager, peer, "cfheaders don't end at the filter checkpoint");
+            break;
+        }
+
+        manager->cfIntervals[i] = malloc(count*sizeof(UInt256));
+        assert(manager->cfIntervals[i] != NULL);
+        memcpy(manager->cfIntervals[i], filterHashes, count*sizeof(UInt256));
+        _BWCfGotReply(manager, peer);
+        break;
+    }
+
+    // a multi-peer request: recent headers, or a disputed checkpoint interval
+    r = _BWCfFindResponse(manager->cfResponses, peer);
+
+    if (r && ! r->answered && UInt256Eq(stopHash, manager->cfRequestStop)) {
+        r->hashes = malloc((count ? count : 1)*sizeof(UInt256));
+        assert(r->hashes != NULL);
+        memcpy(r->hashes, filterHashes, count*sizeof(UInt256));
+        r->count = count;
+        r->prev = prevFilterHeader;
+        r->answered = 1;
+        _BWCfGotReply(manager, peer);
+
+        if (manager->cfRequest == BW_CF_REQUEST_RECENT) _BWCfEvaluateRecent(manager);
+        else if (manager->cfRequest == BW_CF_REQUEST_DISPUTE) _BWCfEvaluateDispute(manager);
+    }
+
+    _BWPeerManagerCompactFilterProgress(manager);
+    warning = manager->cfWarning, manager->cfWarning = NULL;
+    pthread_mutex_unlock(&manager->lock);
+    _BWCfFlushWarning(manager, warning);
+}
+
+static void _peerRelayedCfilter(void *info, UInt256 blockHash, const uint8_t *filter, size_t filterLen)
+{
+    BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
+    BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
+    const char *warning;
+
+    pthread_mutex_lock(&manager->lock);
+
+    for (size_t i = 0; manager->cfPhase == BW_CF_RESOLVE && i < array_count(manager->cfResolve); i++) {
+        BWCfResponse *r = &manager->cfResolve[i];
+
+        if (r->peer != peer || r->answered || ! UInt256Eq(blockHash, manager->cfResolveBlockHash)) continue;
+
+        if (! UInt256Eq(BWCompactBlockFilterHash(filter, filterLen), r->hashes[0])) { // must be what it claimed
+            _BWPeerManagerCompactFilterPeerBanned(manager, peer, "filter doesn't hash to its cfheaders hash");
+        }
+        else {
+            manager->cfResolveFilters[i] = malloc(filterLen ? filterLen : 1);
+            assert(manager->cfResolveFilters[i] != NULL);
+            memcpy(manager->cfResolveFilters[i], filter, filterLen);
+            manager->cfResolveFilterLens[i] = filterLen;
+            r->answered = 1;
+            _BWCfGotReply(manager, peer);
+        }
+
+        _BWCfEvaluateResolve(manager, NULL);
+        break;
+    }
+
+    _BWPeerManagerCompactFilterProgress(manager);
+    warning = manager->cfWarning, manager->cfWarning = NULL;
+    pthread_mutex_unlock(&manager->lock);
+    _BWCfFlushWarning(manager, warning);
+}
+
+static void _peerRelayedFullBlock(void *info, BWFullBlock *block)
+{
+    BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
+    BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
+    const char *warning;
+
+    pthread_mutex_lock(&manager->lock);
+
+    if (manager->cfPhase == BW_CF_RESOLVE && manager->cfResolveBlockPeer == peer &&
+        UInt256Eq(block->header->blockHash, manager->cfResolveBlockHash)) {
+        manager->cfResolveBlockPeer = NULL;
+        _BWCfGotReply(manager, peer);
+        _BWCfEvaluateResolve(manager, block);
+    }
+
+    _BWPeerManagerCompactFilterProgress(manager);
+    warning = manager->cfWarning, manager->cfWarning = NULL;
+    pthread_mutex_unlock(&manager->lock);
+    BWFullBlockFree(block);
+    _BWCfFlushWarning(manager, warning);
+}
+
 static void _peerConnected(void *info)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
@@ -1362,6 +2334,7 @@ static void _peerConnected(void *info)
 
         manager->downloadPeer = peer;
         manager->isConnected = 1;
+        if (! BWPeerCompactFilterMode(peer)) _BWPeerManagerCompactFilterReset(manager); // headers not checked by bloom
         manager->estimatedHeight = BRPeerLastBlock(peer);
         peer_log(peer, "download peer syncs with %s", BWPeerCompactFilterMode(peer) ? "compact filters" :
                  "bloom filters");
@@ -1369,9 +2342,13 @@ static void _peerConnected(void *info)
         BRPeerSetCurrentBlockHeight(peer, manager->lastBlock->height);
         _BRPeerManagerPublishPendingTx(manager, peer);
 
-        if (manager->lastBlock->height < BRPeerLastBlock(peer)) { // start blockchain sync
-            UInt256 locators[_BRPeerManagerBlockLocators(manager, NULL, 0)];
-            size_t count = _BRPeerManagerBlockLocators(manager, locators, sizeof(locators)/sizeof(*locators));
+        if (_BWCfTip(manager)->height < BRPeerLastBlock(peer)) { // start blockchain sync
+            UInt256 locators[_BRPeerManagerBlockLocators(manager, NULL, 0) + 1];
+            size_t count = 0;
+
+            // compact filter headers continue from the pending headers past lastBlock, if there are any
+            if (array_count(manager->cfHeaders) > 0) locators[count++] = _BWCfTip(manager)->blockHash;
+            count += _BRPeerManagerBlockLocators(manager, &locators[count], sizeof(locators)/sizeof(*locators) - count);
 
             BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT); // schedule sync timeout
 
@@ -1386,10 +2363,20 @@ static void _peerConnected(void *info)
             }
             else BRPeerSendGetheaders(peer, locators, count, UINT256_ZERO);
         }
+        else if (BWPeerCompactFilterMode(peer) && manager->lastBlock->height < BRPeerLastBlock(peer)) {
+            // headers are synced. if filter headers aren't, they're next (progress, below, cancels this otherwise)
+            BRPeerScheduleDisconnect(peer, PROTOCOL_TIMEOUT);
+        }
         else { // we're already synced
             manager->connectFailureCount = 0; // reset connect failure count
             _BRPeerManagerLoadMempools(manager);
         }
+    }
+
+    // a new compact filter peer can answer filter header requests
+    if (BWPeerCompactFilterMode(peer) && BRPeerConnectStatus(peer) == BRPeerStatusConnected) {
+        if (manager->cfPhase == BW_CF_SYNCED) manager->connectFailureCount = 0; // as for a synced bloom peer
+        _BWPeerManagerCompactFilterProgress(manager);
     }
 
     pthread_mutex_unlock(&manager->lock);
@@ -1524,8 +2511,14 @@ static void _peerDisconnected(void *info, int error)
         break;
     }
 
+    _BWCfPeerGone(manager, peer);
+    _BWCfAfterPeerGone(manager);
+    const char *cfWarning = manager->cfWarning;
+
+    manager->cfWarning = NULL;
     BRPeerFree(peer);
     pthread_mutex_unlock(&manager->lock);
+    _BWCfFlushWarning(manager, cfWarning);
 
     for (size_t i = 0; i < txCount; i++) {
         txCallback[i](txInfo[i], txError);
@@ -1891,7 +2884,13 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
     // past that point every block in the chain must have been checked for wallet transactions: a merkleblock in bloom
     // filter mode, and in compact filter mode a block whose filter was checked. this keeps saved blocks and mode
     // switches safe
-    if (block->totalTx == 0 && block->timestamp + 7*24*60*60 > manager->earliestKeyTime + 2*60*60) {
+    if (block->totalTx == 0 && cfActive && (array_count(manager->cfHeaders) > 0 ||
+        block->timestamp + 7*24*60*60 > manager->earliestKeyTime + 2*60*60)) {
+        // compact filter headers past the cutoff wait in cfHeaders until their filters are checked
+        if (_BWCfAddHeader(manager, peer, block)) _BWPeerManagerCompactFilterProgress(manager);
+        block = NULL;
+    }
+    else if (block->totalTx == 0 && block->timestamp + 7*24*60*60 > manager->earliestKeyTime + 2*60*60) {
         BRMerkleBlockFree(block);
         block = NULL;
     }
@@ -2258,6 +3257,18 @@ BRPeerManager *BRPeerManagerNew(const BRChainParams *params, BRWallet *wallet, u
     array_new(manager->apiPeers, 0);
     array_new(manager->cfApiPeers, 0);
     manager->syncMode = BWSyncModeBloom;
+    array_new(manager->cfHeaders, 0);
+    array_new(manager->cfFork, 0);
+    array_new(manager->bannedPeers, 0);
+    array_new(manager->cfCheckptResponses, 0);
+    array_new(manager->cfCheckpoints, 0);
+    array_new(manager->cfFilterHeaders, 0);
+    array_new(manager->cfIntervals, 0);
+    array_new(manager->cfIntervalPeers, 0);
+    array_new(manager->cfResponses, 0);
+    array_new(manager->cfResolve, 0);
+    array_new(manager->cfResolveFilters, 0);
+    array_new(manager->cfResolveFilterLens, 0);
     array_new(manager->connectedPeers, PEER_MAX_CONNECTIONS);
     manager->blocks = BRSetNew(BRMerkleBlockHash, BRMerkleBlockEq, blocksCount);
     manager->orphans = BRSetNew(_BRPrevBlockHash, _BRPrevBlockEq, blocksCount); // orphans are indexed by prevBlock
@@ -2387,6 +3398,7 @@ static size_t _BWPeerManagerSetApiPeerList(BRPeerManager *manager, BRPeer **list
         int exists = 0;
 
         if (UInt128IsZero(peer.address) || (peer.services & services) != services) continue;
+        if (_BWPeerManagerIsBanned(manager, &peer)) continue;
         if (peer.port == 0) peer.port = manager->params->standardPort;
         peer.flags = 0;
 
@@ -2438,6 +3450,7 @@ void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode)
     if (manager->syncMode != mode) {
         manager_log("sync mode %d -> %d", manager->syncMode, mode);
         manager->syncMode = mode;
+        if (mode == BWSyncModeBloom) _BWPeerManagerCompactFilterReset(manager); // bloom resumes from lastBlock
 
         // the disconnected peers are replaced by peers of the new mode when _peerDisconnected() reconnects
         for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
@@ -2586,9 +3599,17 @@ void BRPeerManagerConnect(BRPeerManager *manager)
             if (manager->apiPeers[i].flags == 0) array_add(apiPeers, manager->apiPeers[i]);
         }
 
-        for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->syncMode != BWSyncModeBloom &&
-             i < array_count(manager->cfApiPeers); i++) {
-            if (manager->cfApiPeers[i].flags == 0) array_add(cfApiPeers, manager->cfApiPeers[i]);
+        for (int pass = 0; pass < 2 && array_count(cfApiPeers) == 0; pass++) {
+            // nodes often drop idle connections, which marks api peers failed. once every compact filter api peer
+            // is marked, give them another turn: the other peers mostly don't serve filters (banned ones stay out)
+            for (size_t i = array_count(manager->cfApiPeers); pass == 1 && i > 0; i--) {
+                manager->cfApiPeers[i - 1].flags = 0;
+            }
+
+            for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->syncMode != BWSyncModeBloom &&
+                 i < array_count(manager->cfApiPeers); i++) {
+                if (manager->cfApiPeers[i].flags == 0) array_add(cfApiPeers, manager->cfApiPeers[i]);
+            }
         }
 
         while (array_count(cfApiPeers) + array_count(apiPeers) + array_count(peers) > 0 &&
@@ -2612,6 +3633,11 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                 i = SIZE_MAX;
             }
 
+            if (i != SIZE_MAX && _BWPeerManagerIsBanned(manager, &pool[i])) { // served bad compact filter data
+                array_rm(pool, i);
+                i = SIZE_MAX;
+            }
+
             if (i != SIZE_MAX) {
                 info = calloc(1, sizeof(*info));
                 assert(info != NULL);
@@ -2629,6 +3655,10 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                                    _peerRelayedTx, _peerHasTx, _peerRejectedTx, _peerRelayedBlock, _peerDataNotfound,
                                    _peerSetFeePerKb, _peerRequestedTx, _peerNetworkIsReachable, _peerThreadCleanup);
                 BRPeerSetEarliestKeyTime(info->peer, manager->earliestKeyTime);
+                if (BWPeerCompactFilterMode(info->peer)) {
+                    BWPeerSetCompactFilterCallbacks(info->peer, _peerRelayedCfcheckpt, _peerRelayedCfheaders,
+                                                    _peerRelayedCfilter, _peerRelayedFullBlock);
+                }
                 BRPeerConnect(info->peer);
 
                 if (BRPeerConnectStatus(info->peer) == BRPeerStatusDisconnected) {
@@ -2717,6 +3747,7 @@ void BRPeerManagerRescan(BRPeerManager *manager)
     if (manager->isConnected) {
         // Stop privacy shield if running
         _BRPeerManagerStopPrivacyShield(manager);
+        _BWPeerManagerCompactFilterReset(manager); // pending headers continue from the old lastBlock
 
         // start the chain download from the most recent checkpoint that's at least a week older than earliestKeyTime
         for (size_t i = manager->params->checkpointsCount; i > 0; i--) {
@@ -2973,6 +4004,19 @@ void BRPeerManagerFree(BRPeerManager *manager)
     array_free(manager->peers);
     array_free(manager->apiPeers);
     array_free(manager->cfApiPeers);
+    _BWPeerManagerCompactFilterReset(manager);
+    array_free(manager->cfHeaders);
+    array_free(manager->cfFork);
+    array_free(manager->bannedPeers);
+    array_free(manager->cfCheckptResponses);
+    array_free(manager->cfCheckpoints);
+    array_free(manager->cfFilterHeaders);
+    array_free(manager->cfIntervals);
+    array_free(manager->cfIntervalPeers);
+    array_free(manager->cfResponses);
+    array_free(manager->cfResolve);
+    array_free(manager->cfResolveFilters);
+    array_free(manager->cfResolveFilterLens);
     for (size_t i = array_count(manager->connectedPeers); i > 0; i--) BRPeerFree(manager->connectedPeers[i - 1]);
     array_free(manager->connectedPeers);
     BRSetApply(manager->blocks, NULL, _setApplyFreeBlock);

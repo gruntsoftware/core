@@ -420,7 +420,13 @@ static int _BRPeerAcceptTxMessage(BRPeer *peer, const uint8_t *msg, size_t msgLe
     UInt256 txHash;
     int r = 1;
 
-    if (! tx) {
+    if (! tx && ctx->cfMode && msgLen == 10 && msg[4] == 0x00 && msg[5] == 0x00) {
+        // version, no inputs, no outputs, locktime: an MWEB-only transaction with its MWEB data stripped, which is
+        // how litecoin nodes send one to a peer that doesn't support MWEB. compact filter peers relay every mempool
+        // transaction (bloom filters never match these), and there's nothing in it for this wallet
+        peer_log(peer, "ignoring MWEB-only tx");
+    }
+    else if (! tx) {
         peer_log(peer, "malformed tx message with length: %zu", msgLen);
         r = 0;
     }
@@ -1821,4 +1827,10 @@ void BRPeerFree(BRPeer *peer)
 void BRPeerAcceptMessageTest(BRPeer *peer, const uint8_t *msg, size_t msgLen, const char *type)
 {
     _BRPeerAcceptMessage(peer, msg, msgLen, type);
+}
+
+// for tests: returns what _BRPeerAcceptMessage() returns, 0 means the peer is disconnected for a protocol error
+int BRPeerAcceptMessageTestResult(BRPeer *peer, const uint8_t *msg, size_t msgLen, const char *type)
+{
+    return _BRPeerAcceptMessage(peer, msg, msgLen, type);
 }
