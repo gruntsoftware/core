@@ -28,6 +28,7 @@
 #include "BWCompactBlockFilterTestVectors.h"
 #include "BWFullBlock.h"
 #include "BWPeerCompactFilterTestVectors.h"
+#include "BWCompactFilterSync.h"
 #include "BRMerkleBlock.h"
 #include "BRWallet.h"
 #include "BRKey.h"
@@ -2815,6 +2816,7 @@ int BWMerkleBlockFromTxHashesTests()
 }
 
 void BRPeerAcceptMessageTest(BRPeer *peer, const uint8_t *msg, size_t len, const char *type);
+int BRPeerAcceptMessageTestResult(BRPeer *peer, const uint8_t *msg, size_t len, const char *type);
 
 static struct {
     int cfilters, cfheaders, cfcheckpts, blocks;
@@ -2909,6 +2911,16 @@ int BWPeerCompactFilterTests()
         ! UInt256Eq(_testCf.firstHeader, UInt256Reverse(uint256(BW_TEST_CFCHECKPT_FIRST_HEADER))))
         r = 0, fprintf(stderr, "***FAILED*** %s: cfcheckpt\n", __func__);
 
+    // an MWEB-only tx, as a node sends it to a peer without MWEB support, is ignored in compact filter mode
+    uint8_t mwebOnly[10] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    if (BRPeerAcceptMessageTestResult(p, mwebOnly, sizeof(mwebOnly), MSG_TX) != 1)
+        r = 0, fprintf(stderr, "***FAILED*** %s: MWEB-only tx not ignored\n", __func__);
+    BWPeerSetCompactFilterMode(p, 0);
+    if (BRPeerAcceptMessageTestResult(p, mwebOnly, sizeof(mwebOnly), MSG_TX) != 0) // still malformed in bloom mode
+        r = 0, fprintf(stderr, "***FAILED*** %s: MWEB-only tx accepted in bloom mode\n", __func__);
+    BWPeerSetCompactFilterMode(p, 1);
+
     // malformed messages aren't passed on
     BRPeerAcceptMessageTest(p, cfilter, cfilterLen - 1, BW_MSG_CFILTER);
     BRPeerAcceptMessageTest(p, cfheaders, cfheadersLen - 1, BW_MSG_CFHEADERS);
@@ -2922,6 +2934,138 @@ int BWPeerCompactFilterTests()
     if (_testCf.block) BWFullBlockFree(_testCf.block);
     free(cfilter), free(cfheaders), free(cfcheckpt), free(block);
     BRPeerFree(p);
+    return r;
+}
+
+int BWCompactFilterSyncTests()
+{
+    int r = 1;
+    UInt256 h[8];
+
+    for (int i = 0; i < 8; i++) { memset(&h[i], 0, sizeof(h[i])); h[i].u8[0] = (uint8_t)(i + 1); }
+
+    // filter header chain: the BIP158 vectors give each block's previous header, filter and header
+    for (size_t v = 0; v < sizeof(BWCompactBlockFilterTestVectors)/sizeof(*BWCompactBlockFilterTestVectors); v++) {
+        uint8_t *filter = NULL;
+        size_t len = _testHexDecode(BWCompactBlockFilterTestVectors[v].filter,
+                                    strlen(BWCompactBlockFilterTestVectors[v].filter), &filter);
+        UInt256 hash = BWCompactBlockFilterHash(filter, len), header;
+
+        BWFilterHeadersFromHashes(UInt256Reverse(uint256(BWCompactBlockFilterTestVectors[v].prevHeader)), &hash, 1,
+                                  &header);
+        if (! UInt256Eq(header, UInt256Reverse(uint256(BWCompactBlockFilterTestVectors[v].header))))
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterHeadersFromHashes() vector %zu\n", __func__, v);
+        free(filter);
+    }
+
+    UInt256 chain[3], two[2];
+
+    BWFilterHeadersFromHashes(h[0], &h[1], 3, chain); // the same as one at a time
+    BWFilterHeadersFromHashes(h[0], &h[1], 1, &two[0]);
+    BWFilterHeadersFromHashes(two[0], &h[2], 1, &two[1]);
+    if (! UInt256Eq(chain[0], two[0]) || ! UInt256Eq(chain[1], two[1]))
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterHeadersFromHashes() chaining\n", __func__);
+
+    // hardcoded checkpoint contradictions. table hashes are in display order, like BRChainParams
+    BWFilterCheckPoint table[] = {
+        { 1000, UINT256_ZERO }, { 2500, UINT256_ZERO }, { 3000, UINT256_ZERO }, { 9000, UINT256_ZERO }
+    };
+    UInt256 cps[4] = { h[0], h[1], h[2], h[3] }; // heights 1000 to 4000
+
+    table[0].filterHeader = UInt256Reverse(h[0]), table[1].filterHeader = UInt256Reverse(h[5]); // 2500 is skipped
+    table[2].filterHeader = UInt256Reverse(h[2]), table[3].filterHeader = UInt256Reverse(h[7]); // 9000 is past the list
+    if (BWFilterCheckpointsContradiction(table, 4, cps, 4) != SIZE_MAX)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterCheckpointsContradiction() agree\n", __func__);
+    cps[2] = h[6];
+    if (BWFilterCheckpointsContradiction(table, 4, cps, 4) != 2)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterCheckpointsContradiction() contradict\n", __func__);
+    if (BWFilterCheckpointsContradiction(table, 4, cps, 2) != SIZE_MAX) // too short to reach the contradiction
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterCheckpointsContradiction() short\n", __func__);
+
+    // first difference between peers' lists
+    UInt256 a[5] = { h[0], h[1], h[2], h[3], h[4] }, b[5] = { h[0], h[1], h[2], h[3], h[4] },
+            c[3] = { h[0], h[1], h[2] };
+    const UInt256 *lists[3] = { a, b, c };
+    size_t counts[3] = { 5, 5, 3 };
+
+    if (BWFilterListsFirstDifference(lists, counts, 3) != SIZE_MAX) // c is shorter but agrees
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterListsFirstDifference() agree\n", __func__);
+    b[4] = h[7];
+    if (BWFilterListsFirstDifference(lists, counts, 3) != 4)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterListsFirstDifference() at 4\n", __func__);
+    c[1] = h[7];
+    if (BWFilterListsFirstDifference(lists, counts, 3) != 1)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterListsFirstDifference() at 1\n", __func__);
+    if (BWFilterListsFirstDifference(lists, counts, 1) != SIZE_MAX || BWFilterListsFirstDifference(NULL, NULL, 0) !=
+        SIZE_MAX)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterListsFirstDifference() one or none\n", __func__);
+
+    // strict majority, at least (n + 2)/2
+    UInt256 v3[3] = { h[1], h[0], h[1] }, v2[2] = { h[0], h[1] }, v4[4] = { h[0], h[0], h[1], h[1] },
+            v4b[4] = { h[2], h[0], h[0], h[0] };
+
+    if (BWStrictMajority(v3, 3) == SIZE_MAX || ! UInt256Eq(v3[BWStrictMajority(v3, 3)], h[1]))
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWStrictMajority() 2 of 3\n", __func__);
+    if (BWStrictMajority(v2, 2) != SIZE_MAX || BWStrictMajority(v4, 4) != SIZE_MAX)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWStrictMajority() tie\n", __func__);
+    if (BWStrictMajority(v4b, 4) == SIZE_MAX || ! UInt256Eq(v4b[BWStrictMajority(v4b, 4)], h[0]) ||
+        BWStrictMajority(h, 1) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWStrictMajority() 3 of 4, 1 of 1\n", __func__);
+
+    // a filter checked against its block: the node's real filter has every output script, a filter built without
+    // one of them doesn't, and a malformed one is reported
+    uint8_t *raw = NULL, *cf = NULL;
+    size_t rawLen = _testHexDecode(BWTestBlockHex, strlen(BWTestBlockHex), &raw),
+           cfLen = _testHexDecode(BWTestCfilterHex, strlen(BWTestCfilterHex), &cf), off = 33, l = 0;
+    BWFullBlock *block = BWFullBlockParse(raw, rawLen);
+    uint64_t filterLen = BRVarInt(&cf[off], cfLen - off, &l);
+
+    if (! block || BWFilterMissesBlockScripts(&cf[off + l], (size_t)filterLen, block) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterMissesBlockScripts() real filter\n", __func__);
+
+    if (block) {
+        size_t n = BWFullBlockOutputScripts(block, 1, NULL, NULL, 0);
+        const uint8_t *scripts[n];
+        size_t lens[n];
+        n = BWFullBlockOutputScripts(block, 1, scripts, lens, n);
+        // a filter with the second transaction's output scripts except its first misses the rest of the block
+        size_t len = BWCompactBlockFilterBuild(NULL, 0, block->header->blockHash, &scripts[1], &lens[1], n - 1);
+        uint8_t *partial = malloc(len);
+
+        len = BWCompactBlockFilterBuild(partial, len, block->header->blockHash, &scripts[1], &lens[1], n - 1);
+        if (BWFilterMissesBlockScripts(partial, len, block) != 1)
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterMissesBlockScripts() partial filter\n", __func__);
+        if (BWFilterMissesBlockScripts(partial, 0, block) != -1)
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWFilterMissesBlockScripts() malformed\n", __func__);
+        free(partial);
+        BWFullBlockFree(block);
+    }
+
+    free(raw), free(cf);
+
+    // the hardcoded filter checkpoint tables: sorted, at multiples of 1000, and the list agrees with itself
+    const BRChainParams *params[] = { &BRMainNetParams, &BRTestNetParams };
+
+    for (size_t p = 0; p < 2; p++) {
+        const BWFilterCheckPoint *t = params[p]->filterCheckpoints;
+        size_t n = params[p]->filterCheckpointsCount, top = (n > 0) ? t[n - 1].height/1000 : 0;
+        UInt256 *list = calloc(top ? top : 1, sizeof(*list));
+
+        if (n < 30) r = 0, fprintf(stderr, "***FAILED*** %s: filter checkpoint table %zu too short\n", __func__, p);
+
+        for (size_t i = 0; i < n; i++) {
+            if (t[i].height == 0 || t[i].height % 1000 != 0 || (i > 0 && t[i].height <= t[i - 1].height) ||
+                UInt256IsZero(t[i].filterHeader))
+                r = 0, fprintf(stderr, "***FAILED*** %s: filter checkpoint %zu of table %zu\n", __func__, i, p);
+            else list[t[i].height/1000 - 1] = UInt256Reverse(t[i].filterHeader);
+        }
+
+        size_t bad = BWFilterCheckpointsContradiction(t, n, list, top);
+
+        if (bad != SIZE_MAX) r = 0, fprintf(stderr, "***FAILED*** %s: table %zu contradicts itself\n", __func__, p);
+        free(list);
+    }
+
     return r;
 }
 
@@ -3469,6 +3613,8 @@ int BRRunTests()
     printf("BWPeerCompactFilterTests...         ");
     printf("%s\n", (BWPeerCompactFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
+    printf("BWCompactFilterSyncTests...         ");
+    printf("%s\n", (BWCompactFilterSyncTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWPeerManagerSyncModeTests...       ");
     printf("%s\n", (BWPeerManagerSyncModeTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPeerManagerTests...               ");
