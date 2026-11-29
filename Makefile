@@ -85,7 +85,7 @@ BWFullBlock.o:      BWFullBlock.h BRMerkleBlock.h BRTransaction.h BRCrypto.h BRA
 BRBloomFilter.o:    BRBloomFilter.h BRCrypto.h BRInt.h
 BRCrypto.o:         BRCrypto.h BRInt.h
 BRKey.o:            BRKey.h BRAddress.h BRBase58.h BRInt.h
-BRMerkleBlock.o:    BRMerkleBlock.h BRCrypto.h BRInt.h
+BRMerkleBlock.o:    BRMerkleBlock.h BRCrypto.h BRArray.h BRInt.h
 BRPaymentProtocol.o: BRPaymentProtocol.h BRTransaction.h BRAddress.h BRKey.h BRInt.h
 BRPeer.o:           BRPeer.h BWFullBlock.h BWCompactBlockFilter.h BRMerkleBlock.h BRTransaction.h BRAddress.h \
                     BRSet.h BRArray.h BRCrypto.h BRInt.h

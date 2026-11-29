@@ -25,6 +25,7 @@
 #include "BRMerkleBlock.h"
 #include "BRCrypto.h"
 #include "BRAddress.h"
+#include "BRArray.h"
 #include <stdlib.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -234,6 +235,103 @@ void BRMerkleBlockSetTxHashes(BRMerkleBlock *block, const UInt256 hashes[], size
     if (block->flags) free(block->flags);
     block->flags = (flagsLen > 0) ? malloc(flagsLen) : NULL;
     if (block->flags) memcpy(block->flags, flags, flagsLen);
+}
+
+// ---- partial merkle tree builder (BIP37 merkleblock encoding, as in bitcoin core's CPartialMerkleTree) ----
+
+typedef struct {
+    UInt256 **levels;     // levels[0] is the tx hashes, levels[height] is the root
+    size_t *widths;
+    const uint8_t *matched;
+    size_t txCount;
+    UInt256 *hashes;      // output, array_* managed
+    uint8_t *flags;       // output bytes
+    size_t flagCount;     // output bits
+} _BWPartialTree;
+
+static void _BWPartialTreeAddFlag(_BWPartialTree *t, int bit)
+{
+    if (t->flagCount % 8 == 0) t->flags = realloc(t->flags, t->flagCount/8 + 1), t->flags[t->flagCount/8] = 0;
+    assert(t->flags != NULL);
+    if (bit) t->flags[t->flagCount/8] |= (uint8_t)(1 << (t->flagCount % 8));
+    t->flagCount++;
+}
+
+static void _BWPartialTreeBuild(_BWPartialTree *t, int height, size_t pos)
+{
+    size_t start = pos << height, end = (pos + 1) << height;
+    int parentOfMatch = 0;
+
+    if (end > t->txCount) end = t->txCount;
+    for (size_t i = start; ! parentOfMatch && i < end; i++) parentOfMatch = (t->matched[i] != 0);
+    _BWPartialTreeAddFlag(t, parentOfMatch);
+
+    if (height == 0 || ! parentOfMatch) { // leaf or pruned subtree, store its hash
+        array_add(t->hashes, t->levels[height][pos]);
+    }
+    else {
+        _BWPartialTreeBuild(t, height - 1, pos*2);
+        if (pos*2 + 1 < t->widths[height - 1]) _BWPartialTreeBuild(t, height - 1, pos*2 + 1);
+    }
+}
+
+// returns a merkle block with header fields from header and a partial merkle tree proving the matched transactions,
+// the same structure a BIP37 "merkleblock" message carries. txHashes are all of the block's transaction ids in
+// block order, and matched[i] is non-zero for each transaction to include. returns NULL if txCount is 0
+// the result must be freed by calling BRMerkleBlockFree()
+BRMerkleBlock *BWMerkleBlockFromTxHashes(const BRMerkleBlock *header, const UInt256 txHashes[], size_t txCount,
+                                         const uint8_t matched[])
+{
+    _BWPartialTree t = { NULL, NULL, matched, txCount, NULL, NULL, 0 };
+    BRMerkleBlock *block;
+    int height = 0;
+    uint8_t pair[sizeof(UInt256)*2];
+
+    assert(header != NULL);
+    assert(txHashes != NULL || txCount == 0);
+    assert(matched != NULL || txCount == 0);
+    if (txCount == 0 || txCount > UINT32_MAX) return NULL;
+
+    while (((txCount - 1) >> height) > 0) height++; // tree height, ceil(log2(txCount))
+    t.levels = calloc(height + 1, sizeof(*t.levels));
+    t.widths = calloc(height + 1, sizeof(*t.widths));
+    assert(t.levels != NULL && t.widths != NULL);
+    t.widths[0] = txCount;
+    t.levels[0] = malloc(txCount*sizeof(UInt256));
+    assert(t.levels[0] != NULL);
+    memcpy(t.levels[0], txHashes, txCount*sizeof(UInt256));
+
+    for (int h = 1; h <= height; h++) { // hash each level, duplicating the last hash of odd levels
+        t.widths[h] = (t.widths[h - 1] + 1)/2;
+        t.levels[h] = malloc(t.widths[h]*sizeof(UInt256));
+        assert(t.levels[h] != NULL);
+
+        for (size_t i = 0; i < t.widths[h]; i++) {
+            UInt256Set(pair, t.levels[h - 1][i*2]);
+            UInt256Set(&pair[sizeof(UInt256)], t.levels[h - 1][(i*2 + 1 < t.widths[h - 1]) ? i*2 + 1 : i*2]);
+            BRSHA256_2(&t.levels[h][i], pair, sizeof(pair));
+        }
+    }
+
+    array_new(t.hashes, 16);
+    _BWPartialTreeBuild(&t, height, 0);
+
+    block = BRMerkleBlockCopy(header);
+    free(block->hashes);
+    free(block->flags);
+    block->totalTx = (uint32_t)txCount;
+    block->hashesCount = array_count(t.hashes);
+    block->hashes = malloc(block->hashesCount*sizeof(UInt256));
+    assert(block->hashes != NULL);
+    memcpy(block->hashes, t.hashes, block->hashesCount*sizeof(UInt256));
+    block->flagsLen = (t.flagCount + 7)/8;
+    block->flags = t.flags;
+
+    array_free(t.hashes);
+    for (int h = 0; h <= height; h++) free(t.levels[h]);
+    free(t.levels);
+    free(t.widths);
+    return block;
 }
 
 // recursively walks the merkle tree to calculate the merkle root

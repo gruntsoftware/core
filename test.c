@@ -2706,6 +2706,114 @@ int BWFullBlockTests()
     return r;
 }
 
+// checks a merkle block built by BWMerkleBlockFromTxHashes() against the expected matches
+static int _testPartialMerkleBlock(const BRMerkleBlock *header, const UInt256 txHashes[], size_t txCount,
+                                   const uint8_t matched[], const char *label)
+{
+    int r = 1;
+    BRMerkleBlock *mb = BWMerkleBlockFromTxHashes(header, txHashes, txCount, matched), *parsed;
+    size_t matchCount = 0, n;
+
+    for (size_t i = 0; i < txCount; i++) if (matched[i]) matchCount++;
+
+    if (! mb) {
+        fprintf(stderr, "***FAILED*** BWMerkleBlockFromTxHashes: %s: NULL\n", label);
+        return 0;
+    }
+
+    // merkle root, proof-of-work and timestamp
+    if (! BRMerkleBlockIsValid(mb, (uint32_t)time(NULL)))
+        r = 0, fprintf(stderr, "***FAILED*** BWMerkleBlockFromTxHashes: %s: not valid\n", label);
+    if (! UInt256Eq(mb->blockHash, header->blockHash) || mb->totalTx != txCount || mb->height != header->height)
+        r = 0, fprintf(stderr, "***FAILED*** BWMerkleBlockFromTxHashes: %s: header fields\n", label);
+
+    // the tree proves exactly the matched transactions, in block order
+    UInt256 got[txCount];
+
+    n = BRMerkleBlockTxHashes(mb, got, txCount);
+    for (size_t i = 0, j = 0; n == matchCount && i < txCount; i++) {
+        if (matched[i] && ! UInt256Eq(got[j++], txHashes[i])) n = SIZE_MAX;
+    }
+    if (n != matchCount)
+        r = 0, fprintf(stderr, "***FAILED*** BWMerkleBlockFromTxHashes: %s: matched tx hashes\n", label);
+
+    // survives the merkleblock wire format
+    uint8_t buf[BRMerkleBlockSerialize(mb, NULL, 0)];
+    size_t len = BRMerkleBlockSerialize(mb, buf, sizeof(buf));
+
+    parsed = BRMerkleBlockParse(buf, len);
+    if (! parsed || ! BRMerkleBlockIsValid(parsed, (uint32_t)time(NULL)) ||
+        BRMerkleBlockTxHashes(parsed, NULL, 0) != matchCount || parsed->hashesCount != mb->hashesCount)
+        r = 0, fprintf(stderr, "***FAILED*** BWMerkleBlockFromTxHashes: %s: serialize/parse\n", label);
+    if (parsed) BRMerkleBlockFree(parsed);
+    BRMerkleBlockFree(mb);
+    return r;
+}
+
+int BWMerkleBlockFromTxHashesTests()
+{
+    int r = 1;
+    uint8_t *raw = NULL;
+    size_t rawLen = _testHexDecode(BWTestBlockHex, strlen(BWTestBlockHex), &raw);
+    BWFullBlock *block = (rawLen != SIZE_MAX) ? BWFullBlockParse(raw, rawLen) : NULL;
+    char label[64];
+
+    if (! block) {
+        fprintf(stderr, "***FAILED*** %s: BWFullBlockParse()\n", __func__);
+        free(raw);
+        return 0;
+    }
+
+    size_t n = block->txCount;
+    uint8_t matched[n];
+
+    block->header->height = BW_TEST_BLOCK_HEIGHT;
+    memset(matched, 0, n);
+    r &= _testPartialMerkleBlock(block->header, block->txHashes, n, matched, "no matches");
+    memset(matched, 1, n);
+    r &= _testPartialMerkleBlock(block->header, block->txHashes, n, matched, "all matched");
+
+    for (size_t i = 0; i < n; i++) { // every single transaction, including the last one of each odd level
+        memset(matched, 0, n);
+        matched[i] = 1;
+        snprintf(label, sizeof(label), "tx %zu", i);
+        r &= _testPartialMerkleBlock(block->header, block->txHashes, n, matched, label);
+    }
+
+    uint32_t seed = 1;
+
+    for (int round = 0; round < 50; round++) { // pseudo-random subsets, deterministic so failures reproduce
+        for (size_t i = 0; i < n; i++) {
+            seed = seed*1103515245 + 12345;
+            matched[i] = ((seed >> 16) % (1 + round % 8)) == 0;
+        }
+
+        snprintf(label, sizeof(label), "random subset %d", round);
+        r &= _testPartialMerkleBlock(block->header, block->txHashes, n, matched, label);
+    }
+
+    // single transaction block (the mined test block from BRMerkleBlockTests): the root is the tx hash
+    const char header1[] =
+    "\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x72\x46\x45\xa6"
+    "\xd5\xc6\x2b\x9d\x84\x2d\xc5\xfa\xaf\x8b\xfe\x44\x49\xaf\xa8\x65\x71\xf4\xe9\xba"
+    "\xa7\xc8\x9f\x9f\x21\xc8\xb4\x77\x00\x2f\x68\x59\xff\xff\x0f\x1e\xf6\xbb\x07\x00";
+    BRMerkleBlock *one = BRMerkleBlockParse((const uint8_t *)header1, 80);
+    uint8_t m1 = 1;
+
+    r &= _testPartialMerkleBlock(one, &one->merkleRoot, 1, &m1, "1 tx matched");
+    m1 = 0;
+    r &= _testPartialMerkleBlock(one, &one->merkleRoot, 1, &m1, "1 tx unmatched");
+    BRMerkleBlockFree(one);
+
+    if (BWMerkleBlockFromTxHashes(block->header, block->txHashes, 0, matched) != NULL)
+        r = 0, fprintf(stderr, "***FAILED*** %s: 0 tx\n", __func__);
+
+    BWFullBlockFree(block);
+    free(raw);
+    return r;
+}
+
 void BRPeerAcceptMessageTest(BRPeer *peer, const uint8_t *msg, size_t len, const char *type);
 
 static struct {
@@ -3291,6 +3399,8 @@ int BRRunTests()
     printf("%s\n", (BWCompactBlockFilterTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWFullBlockTests...                 ");
     printf("%s\n", (BWFullBlockTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWMerkleBlockFromTxHashesTests...   ");
+    printf("%s\n", (BWMerkleBlockFromTxHashesTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWPeerCompactFilterTests...         ");
     printf("%s\n", (BWPeerCompactFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
