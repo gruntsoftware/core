@@ -2925,6 +2925,71 @@ int BWPeerCompactFilterTests()
     return r;
 }
 
+int BWPeerManagerSyncModeTests()
+{
+    int r = 1;
+    UInt512 seed = UINT512_ZERO;
+    BRMasterPubKey mpk = BRBIP32MasterPubKey(&seed, sizeof(seed));
+    BRWallet *wallet = BRWalletNew(NULL, 0, mpk);
+    BRPeerManager *manager = BRPeerManagerNew(&BRMainNetParams, wallet, BIP39_CREATION_TIME, NULL, 0, NULL, 0,
+                                              BLOOM_DEFAULT_FALSEPOSITIVE_RATE);
+    uint64_t cf = 0x1800449, spv = SERVICES_NODE_NETWORK | SERVICES_NODE_BLOOM; // cf: NETWORK|WITNESS|CF|..., no BLOOM
+    UInt128 a = UINT128_ZERO, b = UINT128_ZERO;
+    BRPeer many[300];
+
+    a.u16[5] = b.u16[5] = 0xffff;
+    a.u8[12] = b.u8[12] = 192, a.u8[14] = b.u8[14] = 2; // 192.0.2.0/24, reserved for documentation
+    a.u8[15] = 1, b.u8[15] = 2;
+
+    // sync mode, bloom by default. with no download peer the active mode is the requested one
+    if (BWPeerManagerSyncMode(manager) != BWSyncModeBloom || BWPeerManagerActiveSyncMode(manager) != BWSyncModeBloom)
+        r = 0, fprintf(stderr, "***FAILED*** %s: default sync mode\n", __func__);
+
+    BWSyncMode modes[] = { BWSyncModeCompactFilters, BWSyncModeBoth, BWSyncModeBoth, BWSyncModeBloom };
+
+    for (size_t i = 0; i < sizeof(modes)/sizeof(*modes); i++) {
+        BWPeerManagerSetSyncMode(manager, modes[i]);
+        if (BWPeerManagerSyncMode(manager) != modes[i] || BWPeerManagerActiveSyncMode(manager) != modes[i])
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetSyncMode(%d)\n", __func__, modes[i]);
+    }
+
+    // compact filter api peers need NETWORK and COMPACT_FILTERS
+    BRPeer peers[] = {
+        { a, 9333, cf, 0, 0 },                                // accepted
+        { b, 0, cf, 0, 0 },                                   // accepted, default port
+        { b, 9333, cf, 0, 0 },                                // duplicate of the above
+        { a, 9334, 1037, 0, 0 },                              // 0x40d, NETWORK|BLOOM, no COMPACT_FILTERS
+        { b, 9335, BW_SERVICES_NODE_COMPACT_FILTERS, 0, 0 },  // COMPACT_FILTERS, no NETWORK
+        { UINT128_ZERO, 9333, cf, 0, 0 }                      // no address
+    };
+
+    if (BWPeerManagerSetCompactFilterApiPeers(manager, peers, sizeof(peers)/sizeof(*peers)) != 2)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetCompactFilterApiPeers() test 1\n", __func__);
+
+    if (BWPeerManagerSetCompactFilterApiPeers(manager, &peers[3], 1) != 0) // replaces, doesn't append
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetCompactFilterApiPeers() test 2\n", __func__);
+
+    for (size_t i = 0; i < 300; i++) many[i] = ((BRPeer) { a, (uint16_t)(1000 + i), cf | spv, 0, 0 });
+
+    if (BWPeerManagerSetCompactFilterApiPeers(manager, many, 300) != 175) // capped
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetCompactFilterApiPeers() test 3\n", __func__);
+
+    // the two lists are independent: a peer advertising both is accepted by both, each keeps its own rules
+    if (BRPeerManagerSetApiPeers(manager, many, 300) != 175 || BRPeerManagerSetApiPeers(manager, peers, 2) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BRPeerManagerSetApiPeers() unchanged\n", __func__);
+
+    if (BWPeerManagerSetCompactFilterApiPeers(manager, NULL, 0) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetCompactFilterApiPeers() test 4\n", __func__);
+
+    // nothing is connected
+    if (BWPeerManagerCompactFilterPeerCount(manager) != 0 || BWPeerManagerBloomPeerCount(manager) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: peer counts\n", __func__);
+
+    BRPeerManagerFree(manager);
+    BRWalletFree(wallet);
+    return r;
+}
+
 int BRPeerManagerTests()
 {
     int r = 1;
@@ -3404,6 +3469,8 @@ int BRRunTests()
     printf("BWPeerCompactFilterTests...         ");
     printf("%s\n", (BWPeerCompactFilterTests()) ? "success" : (fail++, "***FAIL***"));
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
+    printf("BWPeerManagerSyncModeTests...       ");
+    printf("%s\n", (BWPeerManagerSyncModeTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPeerManagerTests...               ");
     printf("%s\n", (BRPeerManagerTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPaymentProtocolTests...           ");
