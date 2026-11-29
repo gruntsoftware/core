@@ -78,6 +78,14 @@ size_t BRMerkleBlockTxHashes(const BRMerkleBlock *block, UInt256 *txHashes, size
 void BRMerkleBlockSetTxHashes(BRMerkleBlock *block, const UInt256 hashes[], size_t hashesCount,
                               const uint8_t *flags, size_t flagsLen);
 
+// returns a merkle block with the header fields of header and a partial merkle tree proving the matched
+// transactions, the same structure a BIP37 "merkleblock" message carries. used by compact filter (BIP157) sync to turn
+// a downloaded full block into the merkle block that's stored and passed to the wallet. txHashes are all of the
+// block's transaction ids in block order, and matched[i] is non-zero for each transaction to include
+// returns NULL if txCount is 0. the result must be freed by calling BRMerkleBlockFree()
+BRMerkleBlock *BWMerkleBlockFromTxHashes(const BRMerkleBlock *header, const UInt256 txHashes[], size_t txCount,
+                                         const uint8_t matched[]);
+
 // true if merkle tree and timestamp are valid, and proof-of-work matches the stated difficulty target
 // NOTE: this only checks if the block difficulty matches the difficulty target in the header, it does not check if the
 // target is correct for the block's height in the chain - use BRMerkleBlockVerifyDifficulty() for that
