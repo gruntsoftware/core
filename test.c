@@ -2361,6 +2361,21 @@ int BRMerkleBlockTests()
 
     if (c) BRMerkleBlockFree(c);
 
+    // a target claiming more bytes than a hash has is rejected without being decoded (it was decoded into a 32 byte
+    // buffer at that size first, writing past it)
+    if (b) {
+        uint32_t target = b->target, sizes[] = { 0x1f, 0x21, 0x40, 0xff };
+
+        for (size_t i = 0; i < sizeof(sizes)/sizeof(*sizes); i++) {
+            b->target = (sizes[i] << 24) | 0x0fffff;
+            if (BRMerkleBlockIsValid(b, (uint32_t)time(NULL)))
+                r = 0, fprintf(stderr, "***FAILED*** %s: target size 0x%x accepted\n", __func__, sizes[i]);
+        }
+
+        b->target = target;
+        if (! BRMerkleBlockIsValid(b, (uint32_t)time(NULL)))
+            r = 0, fprintf(stderr, "***FAILED*** %s: valid block rejected after target checks\n", __func__);
+    }
 
     if (b) BRMerkleBlockFree(b);
     return r;
