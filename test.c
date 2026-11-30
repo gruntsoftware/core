@@ -54,6 +54,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -2362,18 +2366,22 @@ int BRMerkleBlockTests()
     if (c) BRMerkleBlockFree(c);
 
     // a target claiming more bytes than a hash has is rejected without being decoded (it was decoded into a 32 byte
-    // buffer at that size first, writing past it)
+    // buffer at that size first, writing past it), and a size of 32 is decoded inside it for a regtest limit
     if (b) {
         uint32_t target = b->target, sizes[] = { 0x1f, 0x21, 0x40, 0xff };
 
         for (size_t i = 0; i < sizeof(sizes)/sizeof(*sizes); i++) {
             b->target = (sizes[i] << 24) | 0x0fffff;
-            if (BRMerkleBlockIsValid(b, (uint32_t)time(NULL)))
+            if (BRMerkleBlockIsValid(b, (uint32_t)time(NULL)) ||
+                (sizes[i] > 0x20 && BWMerkleBlockIsValidPow(b, (uint32_t)time(NULL), 0x207fffff)))
                 r = 0, fprintf(stderr, "***FAILED*** %s: target size 0x%x accepted\n", __func__, sizes[i]);
         }
 
+        b->target = 0x207fffff;
+        if (BRMerkleBlockIsValid(b, (uint32_t)time(NULL))) // above the mainnet limit
+            r = 0, fprintf(stderr, "***FAILED*** %s: regtest target accepted on mainnet\n", __func__);
         b->target = target;
-        if (! BRMerkleBlockIsValid(b, (uint32_t)time(NULL)))
+        if (! BRMerkleBlockIsValid(b, (uint32_t)time(NULL)) || ! BWMerkleBlockIsValidPow(b, (uint32_t)time(NULL), 0))
             r = 0, fprintf(stderr, "***FAILED*** %s: valid block rejected after target checks\n", __func__);
     }
 
@@ -2822,6 +2830,24 @@ int BWMerkleBlockFromTxHashesTests()
     r &= _testPartialMerkleBlock(one, &one->merkleRoot, 1, &m1, "1 tx unmatched");
     BRMerkleBlockFree(one);
 
+    // the block compact filter sync stores for a checked block with no wallet transactions (_BWCfCheckedBlock() in
+    // BRPeerManager.c): a merkle tree that's just the merkle root, not matched. it must be valid, prove no
+    // transactions, and survive the merkleblock format, so it saves and loads like a bloom merkleblock with no matches
+    BRMerkleBlock *checked = BRMerkleBlockCopy(block->header), *reparsed;
+
+    checked->totalTx = 1;
+    checked->hashes = malloc(sizeof(UInt256)), checked->flags = calloc(1, 1);
+    checked->hashes[0] = checked->merkleRoot, checked->hashesCount = 1, checked->flagsLen = 1;
+    uint8_t cbuf[BRMerkleBlockSerialize(checked, NULL, 0)];
+
+    reparsed = BRMerkleBlockParse(cbuf, BRMerkleBlockSerialize(checked, cbuf, sizeof(cbuf)));
+    if (! BRMerkleBlockIsValid(checked, (uint32_t)time(NULL)) || BRMerkleBlockTxHashes(checked, NULL, 0) != 0 ||
+        ! reparsed || ! BRMerkleBlockIsValid(reparsed, (uint32_t)time(NULL)) ||
+        BRMerkleBlockTxHashes(reparsed, NULL, 0) != 0)
+        r = 0, fprintf(stderr, "***FAILED*** %s: checked block with no matches\n", __func__);
+    if (reparsed) BRMerkleBlockFree(reparsed);
+    BRMerkleBlockFree(checked);
+
     if (BWMerkleBlockFromTxHashes(block->header, block->txHashes, 0, matched) != NULL)
         r = 0, fprintf(stderr, "***FAILED*** %s: 0 tx\n", __func__);
 
@@ -3146,6 +3172,630 @@ int BWPeerManagerSyncModeTests()
 
     BRPeerManagerFree(manager);
     BRWalletFree(wallet);
+    return r;
+}
+
+// ---- compact filter sync against fake nodes on localhost ----
+//
+// Three nodes serve a chain mined at the regtest difficulty limit (see BRChainParams powLimit), with compact filters
+// built here. The manager syncs it with a small header window, so it takes several windows. One node never answers
+// getcfheaders past the last filter checkpoint, and announces a new transaction every second: it must still time out
+// (relayed transactions used to cancel its reply timeout, and the sync waited for it forever).
+
+void BWPeerManagerSetHeaderWindowTest(BRPeerManager *manager, size_t window);
+size_t BWPeerManagerPendingHeadersPeakTest(BRPeerManager *manager);
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 // SO_NOSIGPIPE is set on the socket instead
+#endif
+
+#define BW_TEST_CHAIN_LENGTH 4600       // blocks after the genesis block
+#define BW_TEST_POW_LIMIT    0x207fffff // regtest
+#define BW_TEST_WINDOW       2500       // headers waiting for filter checks, at most
+#define BW_TEST_SYNC_SECONDS 240
+#define BW_TEST_NODE_SERVICES (SERVICES_NODE_NETWORK | 0x08 | BW_SERVICES_NODE_COMPACT_FILTERS) // 0x08 is witness
+
+static const uint32_t _testWalletHeights[] = { 1500, 3300, 4550 }; // the last is past the last filter checkpoint
+
+static struct {
+    size_t count; // blocks, including the genesis block at height 0
+    uint8_t (*headers)[80];
+    UInt256 *hashes;
+    uint8_t (*txs)[128]; // each block has one transaction, its coinbase
+    size_t *txLens;
+    uint8_t **filters;
+    size_t *filterLens;
+    UInt256 *filterHashes, *filterHeaders;
+} _testChain;
+
+typedef struct {
+    int fd; // listening socket
+    uint16_t port;
+    int muteRecent; // never answers getcfheaders past the last filter checkpoint
+    int relayTxs;   // announces a new transaction every second
+    int handshakeDelay; // milliseconds before answering version, so the nodes connect in a known order
+    int announceBlocks; // announces the chain tip right after each full headers batch
+    uint8_t *served; // times each height started a headers batch, when not NULL
+    volatile int stop;
+    pthread_t thread;
+} BWTestNode;
+
+static volatile int _testSynced, _testSyncError, _testPublished, _testPublishError;
+static volatile size_t _testTip; // the nodes' chain tip, below the last block until it's announced
+
+static void _testPublishDone(void *info, int error) { _testPublishError = error, _testPublished = 1; }
+
+static void _testSyncStopped(void *info, int error) { if (error == 0) _testSynced = 1; else _testSyncError = error; }
+static void _testNoop(void *info) {}
+static void _testSaveBlocks(void *info, int replace, BRMerkleBlock *blocks[], size_t count) {}
+static void _testSavePeers(void *info, int replace, const BRPeer peers[], size_t count) {}
+static int _testReachable(void *info) { return 1; }
+static int _testVerifyDifficulty(const BRMerkleBlock *block, const BRSet *blockSet) { return 1; }
+
+static size_t _testP2pkh(uint8_t *script, uint32_t seed)
+{
+    uint8_t b[4];
+    UInt256 h;
+
+    UInt32SetLE(b, seed);
+    BRSHA256(&h, b, sizeof(b));
+    script[0] = OP_DUP, script[1] = OP_HASH160, script[2] = 20;
+    memcpy(&script[3], h.u8, 20);
+    script[23] = OP_EQUALVERIFY, script[24] = OP_CHECKSIG;
+    return 25;
+}
+
+// a coinbase paying 50 LTC to script
+static size_t _testCoinbase(uint8_t *buf, uint32_t height, const uint8_t *script, size_t scriptLen)
+{
+    size_t off = 0;
+
+    UInt32SetLE(&buf[off], 1), off += 4; // version
+    buf[off++] = 1; // inputs
+    memset(&buf[off], 0, 32), off += 32; // no previous output
+    UInt32SetLE(&buf[off], 0xffffffff), off += 4;
+    buf[off++] = 5, buf[off++] = 4; // input script: push the height
+    UInt32SetLE(&buf[off], height), off += 4;
+    UInt32SetLE(&buf[off], 0xffffffff), off += 4; // sequence
+    buf[off++] = 1; // outputs
+    UInt64SetLE(&buf[off], 5000000000ULL), off += 8;
+    buf[off++] = (uint8_t)scriptLen;
+    memcpy(&buf[off], script, scriptLen), off += scriptLen;
+    UInt32SetLE(&buf[off], 0), off += 4; // lock time
+    return off;
+}
+
+// a transaction for a node to relay, not the wallet's
+static size_t _testRelayTx(uint8_t *buf, uint32_t k)
+{
+    size_t off = 0;
+    UInt256 prev;
+    uint8_t b[4];
+
+    UInt32SetLE(b, k);
+    BRSHA256(&prev, b, sizeof(b));
+    UInt32SetLE(&buf[off], 1), off += 4;
+    buf[off++] = 1;
+    UInt256Set(&buf[off], prev), off += 32;
+    UInt32SetLE(&buf[off], 0), off += 4;
+    buf[off++] = 1, buf[off++] = 0x51; // input script, OP_TRUE
+    UInt32SetLE(&buf[off], 0xffffffff), off += 4;
+    buf[off++] = 1;
+    UInt64SetLE(&buf[off], 100000), off += 8;
+    buf[off++] = 25;
+    off += _testP2pkh(&buf[off], 0x80000000 | k);
+    UInt32SetLE(&buf[off], 0), off += 4;
+    return off;
+}
+
+static void _testFreeChain(void)
+{
+    for (size_t i = 0; _testChain.filters && i < _testChain.count; i++) free(_testChain.filters[i]);
+    free(_testChain.headers), free(_testChain.hashes), free(_testChain.txs), free(_testChain.txLens);
+    free(_testChain.filters), free(_testChain.filterLens), free(_testChain.filterHashes), free(_testChain.filterHeaders);
+    memset(&_testChain, 0, sizeof(_testChain));
+}
+
+// mines the test chain from time start, paying the wallet's first receive addresses at _testWalletHeights
+static void _testBuildChain(BRWallet *wallet, uint32_t start)
+{
+    size_t n = BW_TEST_CHAIN_LENGTH + 1, w = sizeof(_testWalletHeights)/sizeof(*_testWalletHeights);
+    BRAddress addrs[w];
+    uint8_t walletScripts[w][42];
+    size_t walletLens[w];
+    UInt256 prev = UINT256_ZERO, prevFilterHeader = UINT256_ZERO;
+
+    BRWalletUnusedAddrs(wallet, addrs, (uint32_t)w, 0);
+    for (size_t i = 0; i < w; i++) walletLens[i] = BRAddressScriptPubKey(walletScripts[i], 42, addrs[i].s);
+    _testChain.count = n;
+    _testChain.headers = calloc(n, sizeof(*_testChain.headers));
+    _testChain.hashes = calloc(n, sizeof(UInt256));
+    _testChain.txs = calloc(n, sizeof(*_testChain.txs));
+    _testChain.txLens = calloc(n, sizeof(size_t));
+    _testChain.filters = calloc(n, sizeof(uint8_t *));
+    _testChain.filterLens = calloc(n, sizeof(size_t));
+    _testChain.filterHashes = calloc(n, sizeof(UInt256));
+    _testChain.filterHeaders = calloc(n, sizeof(UInt256));
+
+    for (uint32_t h = 0; h < n; h++) {
+        uint8_t script[25], hd[81], *s = script, *hdr = _testChain.headers[h];
+        size_t sLen = _testP2pkh(script, h), i;
+        UInt256 txid;
+
+        for (i = 0; i < w && _testWalletHeights[i] != h; i++);
+        if (i < w) s = walletScripts[i], sLen = walletLens[i];
+        _testChain.txLens[h] = _testCoinbase(_testChain.txs[h], h, s, sLen);
+        BRSHA256_2(&txid, _testChain.txs[h], _testChain.txLens[h]);
+        UInt32SetLE(&hdr[0], 0x20000000);
+        UInt256Set(&hdr[4], prev);
+        UInt256Set(&hdr[36], txid);
+        UInt32SetLE(&hdr[68], start + 150*h);
+        UInt32SetLE(&hdr[72], BW_TEST_POW_LIMIT);
+
+        for (uint32_t nonce = 0;; nonce++) { // about 2 tries at this limit
+            BRMerkleBlock *b;
+            int ok;
+
+            UInt32SetLE(&hdr[76], nonce);
+            memcpy(hd, hdr, 80);
+            hd[80] = 0;
+            b = BRMerkleBlockParse(hd, sizeof(hd));
+            ok = BWMerkleBlockIsValidPow(b, (uint32_t)time(NULL), BW_TEST_POW_LIMIT);
+            if (ok) _testChain.hashes[h] = b->blockHash;
+            BRMerkleBlockFree(b);
+            if (ok) break;
+        }
+
+        const uint8_t *items[] = { s };
+        size_t lens[] = { sLen }, fLen = BWCompactBlockFilterBuild(NULL, 0, _testChain.hashes[h], items, lens, 1);
+
+        _testChain.filters[h] = malloc(fLen);
+        _testChain.filterLens[h] = BWCompactBlockFilterBuild(_testChain.filters[h], fLen, _testChain.hashes[h], items,
+                                                             lens, 1);
+        _testChain.filterHashes[h] = BWCompactBlockFilterHash(_testChain.filters[h], _testChain.filterLens[h]);
+        prevFilterHeader = BWCompactBlockFilterHeader(_testChain.filterHashes[h], prevFilterHeader);
+        _testChain.filterHeaders[h] = prevFilterHeader;
+        prev = _testChain.hashes[h];
+    }
+}
+
+static size_t _testHeightOf(UInt256 hash)
+{
+    for (size_t h = _testChain.count; h > 0; h--) if (UInt256Eq(_testChain.hashes[h - 1], hash)) return h - 1;
+    return SIZE_MAX;
+}
+
+static int _testSend(int fd, const char *type, const uint8_t *payload, size_t len)
+{
+    uint8_t hdr[24];
+    UInt256 h;
+
+    UInt32SetLE(&hdr[0], BRMainNetParams.magicNumber);
+    memset(&hdr[4], 0, 12);
+    memcpy(&hdr[4], type, strlen(type));
+    UInt32SetLE(&hdr[16], (uint32_t)len);
+    BRSHA256_2(&h, payload, len);
+    memcpy(&hdr[20], h.u8, 4);
+    if (send(fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != sizeof(hdr)) return 0;
+
+    for (size_t off = 0; off < len;) {
+        ssize_t n = send(fd, &payload[off], len - off, MSG_NOSIGNAL);
+
+        if (n <= 0) return 0;
+        off += (size_t)n;
+    }
+
+    return 1;
+}
+
+static int _testRecvAll(int fd, uint8_t *buf, size_t len)
+{
+    for (size_t off = 0; off < len;) {
+        ssize_t n = recv(fd, &buf[off], len - off, 0);
+
+        if (n <= 0) return 0;
+        off += (size_t)n;
+    }
+
+    return 1;
+}
+
+// answers one message from the manager's peer, returns false to drop the connection
+static int _testNodeReply(BWTestNode *node, int fd, const char *type, const uint8_t *msg, size_t len)
+{
+    size_t lastCheckpoint = (_testChain.count - 1)/1000*1000, off = 0, l = 0, start, stop;
+    uint8_t *out;
+    int r = 1;
+
+    if (strcmp(type, MSG_VERSION) == 0) {
+        uint8_t v[128];
+
+        if (node->handshakeDelay) usleep(1000*node->handshakeDelay);
+
+        UInt32SetLE(&v[off], 70017), off += 4;
+        UInt64SetLE(&v[off], BW_TEST_NODE_SERVICES), off += 8;
+        UInt64SetLE(&v[off], (uint64_t)time(NULL)), off += 8;
+        memset(&v[off], 0, 52), off += 52; // receiving and sending addresses
+        UInt64SetLE(&v[off], (uint64_t)node->port), off += 8; // nonce
+        v[off++] = 6, memcpy(&v[off], "/test/", 6), off += 6;
+        UInt32SetLE(&v[off], (uint32_t)_testTip), off += 4;
+        v[off++] = 1; // relay
+        return _testSend(fd, MSG_VERSION, v, off) && _testSend(fd, MSG_VERACK, NULL, 0);
+    }
+
+    if (strcmp(type, MSG_PING) == 0) return _testSend(fd, MSG_PONG, msg, len);
+
+    if (strcmp(type, MSG_GETHEADERS) == 0 && len >= 5) {
+        size_t count = (size_t)BRVarInt(&msg[4], len - 4, &l), h = SIZE_MAX;
+
+        for (size_t i = 0; h == SIZE_MAX && i < count && 4 + l + (i + 1)*32 <= len; i++) {
+            h = _testHeightOf(UInt256Get(&msg[4 + l + i*32]));
+        }
+
+        start = (h == SIZE_MAX) ? 1 : h + 1;
+        stop = (start + 2000 <= _testTip + 1) ? start + 2000 : _testTip + 1;
+        if (start > stop) start = stop;
+        out = malloc(9 + (stop - start)*81);
+        off = BRVarIntSet(out, 9, stop - start);
+
+        for (size_t i = start; i < stop; i++) {
+            memcpy(&out[off], _testChain.headers[i], 80), off += 80;
+            out[off++] = 0;
+        }
+
+        r = _testSend(fd, MSG_HEADERS, out, off);
+        free(out);
+        if (node->served && start < stop && node->served[start] < UINT8_MAX) node->served[start]++;
+
+        if (r && node->announceBlocks && stop - start == 2000) { // arrives before the next batch is requested
+            uint8_t inv[37];
+
+            inv[0] = 1;
+            UInt32SetLE(&inv[1], 2); // inv_block
+            UInt256Set(&inv[5], _testChain.hashes[_testTip]);
+            r = _testSend(fd, MSG_INV, inv, sizeof(inv));
+        }
+
+        return r;
+    }
+
+    if (strcmp(type, BW_MSG_GETCFCHECKPT) == 0 && len == 33) {
+        stop = _testHeightOf(UInt256Get(&msg[1]));
+        if (stop == SIZE_MAX) return 1;
+        out = malloc(42 + (stop/1000)*32);
+        out[off++] = BW_COMPACT_BLOCK_FILTER_BASIC;
+        memcpy(&out[off], &msg[1], 32), off += 32;
+        off += BRVarIntSet(&out[off], 9, stop/1000);
+        for (size_t i = 1; i <= stop/1000; i++) UInt256Set(&out[off], _testChain.filterHeaders[i*1000]), off += 32;
+        r = _testSend(fd, BW_MSG_CFCHECKPT, out, off);
+        free(out);
+        return r;
+    }
+
+    if ((strcmp(type, BW_MSG_GETCFHEADERS) == 0 || strcmp(type, BW_MSG_GETCFILTERS) == 0) && len == 37) {
+        start = UInt32GetLE(&msg[1]);
+        stop = _testHeightOf(UInt256Get(&msg[5]));
+        if (stop == SIZE_MAX || start > stop) return 1;
+
+        if (strcmp(type, BW_MSG_GETCFILTERS) == 0) {
+            for (size_t h = start; r && h <= stop && h < start + BW_MAX_CFILTERS_REQUEST; h++) {
+                uint8_t f[64 + _testChain.filterLens[h]];
+
+                off = 0;
+                f[off++] = BW_COMPACT_BLOCK_FILTER_BASIC;
+                UInt256Set(&f[off], _testChain.hashes[h]), off += 32;
+                off += BRVarIntSet(&f[off], 9, _testChain.filterLens[h]);
+                memcpy(&f[off], _testChain.filters[h], _testChain.filterLens[h]), off += _testChain.filterLens[h];
+                r = _testSend(fd, BW_MSG_CFILTER, f, off);
+            }
+
+            return r;
+        }
+
+        if (node->muteRecent && start > lastCheckpoint) return 1;
+        if (stop - start + 1 > BW_MAX_CFHEADERS_REQUEST) return 1;
+        out = malloc(74 + (stop - start + 1)*32);
+        out[off++] = BW_COMPACT_BLOCK_FILTER_BASIC;
+        memcpy(&out[off], &msg[5], 32), off += 32;
+        UInt256Set(&out[off], (start > 0) ? _testChain.filterHeaders[start - 1] : UINT256_ZERO), off += 32;
+        off += BRVarIntSet(&out[off], 9, stop - start + 1);
+        for (size_t h = start; h <= stop; h++) UInt256Set(&out[off], _testChain.filterHashes[h]), off += 32;
+        r = _testSend(fd, BW_MSG_CFHEADERS, out, off);
+        free(out);
+        return r;
+    }
+
+    if (strcmp(type, MSG_GETDATA) == 0 && len >= 1) {
+        size_t count = (size_t)BRVarInt(msg, len, &l);
+
+        for (size_t i = 0; r && i < count && l + (i + 1)*36 <= len; i++) {
+            uint32_t invType = UInt32GetLE(&msg[l + i*36]);
+            UInt256 hash = UInt256Get(&msg[l + i*36 + 4]);
+            size_t h = _testHeightOf(hash);
+            uint8_t b[256];
+
+            if (invType == 2 && h != SIZE_MAX) { // a block, sent without witness data
+                memcpy(b, _testChain.headers[h], 80);
+                b[80] = 1;
+                memcpy(&b[81], _testChain.txs[h], _testChain.txLens[h]);
+                r = _testSend(fd, MSG_BLOCK, b, 81 + _testChain.txLens[h]);
+            }
+            else if (invType == 1) { // a relayed transaction, the k in its input's previous output
+                for (uint32_t k = 0; k < 4096; k++) {
+                    size_t txLen = _testRelayTx(b, k);
+                    UInt256 txHash;
+
+                    BRSHA256_2(&txHash, b, txLen);
+                    if (! UInt256Eq(txHash, hash)) continue;
+                    r = _testSend(fd, MSG_TX, b, txLen);
+                    break;
+                }
+            }
+        }
+
+        return r;
+    }
+
+    return 1; // verack, sendheaders, mempool, getaddr, ... aren't answered
+}
+
+static void _testNodeServe(BWTestNode *node, int fd)
+{
+    uint32_t k = 0;
+    time_t lastRelay = time(NULL);
+    int handshake = 0;
+    size_t announced = _testTip;
+
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+    while (! node->stop) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        int n = poll(&p, 1, 200);
+        uint8_t hdr[24], *msg;
+        char type[13];
+        uint32_t len;
+
+        if (n < 0) break;
+
+        if (node->relayTxs && handshake && time(NULL) > lastRelay && k < 4096) { // announce a transaction
+            uint8_t inv[37], tx[128];
+            size_t txLen = _testRelayTx(tx, k++);
+            UInt256 txHash;
+
+            BRSHA256_2(&txHash, tx, txLen);
+            inv[0] = 1;
+            UInt32SetLE(&inv[1], 1); // inv_tx
+            UInt256Set(&inv[5], txHash);
+            if (! _testSend(fd, MSG_INV, inv, sizeof(inv))) break;
+            lastRelay = time(NULL);
+        }
+
+        if (handshake && announced < _testTip) { // a new block
+            uint8_t inv[37];
+
+            announced = _testTip;
+            inv[0] = 1;
+            UInt32SetLE(&inv[1], 2); // inv_block
+            UInt256Set(&inv[5], _testChain.hashes[announced]);
+            if (! _testSend(fd, MSG_INV, inv, sizeof(inv))) break;
+        }
+
+        if (n == 0) continue;
+        if (! _testRecvAll(fd, hdr, sizeof(hdr))) break;
+        memset(type, 0, sizeof(type));
+        memcpy(type, &hdr[4], 12);
+        len = UInt32GetLE(&hdr[16]);
+        if (len > 0x100000) break;
+        msg = malloc(len ? len : 1);
+        if (! _testRecvAll(fd, msg, len) || ! _testNodeReply(node, fd, type, msg, len)) { free(msg); break; }
+        free(msg);
+        if (strcmp(type, MSG_VERSION) == 0) handshake = 1;
+    }
+
+    close(fd);
+}
+
+static void *_testNodeThread(void *arg)
+{
+    BWTestNode *node = arg;
+
+    while (! node->stop) {
+        struct pollfd p = { node->fd, POLLIN, 0 };
+        int fd;
+
+        if (poll(&p, 1, 200) <= 0) continue;
+        fd = accept(node->fd, NULL, NULL);
+        if (fd >= 0) _testNodeServe(node, fd); // one connection at a time, the manager makes one per node
+    }
+
+    return NULL;
+}
+
+static int _testNodeStart(BWTestNode *node)
+{
+    struct sockaddr_in addr;
+    socklen_t addrLen = sizeof(addr);
+    int one = 1;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    node->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (node->fd < 0) return 0;
+    setsockopt(node->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    if (bind(node->fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(node->fd, 4) != 0 ||
+        getsockname(node->fd, (struct sockaddr *)&addr, &addrLen) != 0) {
+        close(node->fd);
+        return 0;
+    }
+
+    node->port = ntohs(addr.sin_port);
+    node->stop = 0;
+    return (pthread_create(&node->thread, NULL, _testNodeThread, node) == 0);
+}
+
+// syncs the test chain from nodes[0], which is muted and relays transactions, and two honest nodes. returns false on
+// failure. mutedIsDownloadPeer says whether nodes[0] answers its handshake first, so it becomes the download peer
+// and its timeout makes another peer take over, or last, so it's an ordinary peer and only its reply timeout removes it
+static int _testNodeSync(const BRChainParams *params, uint32_t start, int mutedIsDownloadPeer, size_t window,
+                         int announceBlocks, int publish)
+{
+    int r = 1, mutedWasDownloadPeer = 0;
+    UInt512 seed = UINT512_ZERO;
+    BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
+    BWTestNode nodes[3];
+    BRPeer peers[3];
+    size_t n = sizeof(nodes)/sizeof(*nodes), started = 0, w = sizeof(_testWalletHeights)/sizeof(*_testWalletHeights);
+    char muted[INET6_ADDRSTRLEN + 6];
+
+    memset(nodes, 0, sizeof(nodes));
+    nodes[0].muteRecent = ! publish; // only the publish can time out
+    _testTip = BW_TEST_CHAIN_LENGTH - (publish ? 1 : 0); // the last block arrives after the publish
+    nodes[0].relayTxs = 1;
+    nodes[0].handshakeDelay = (mutedIsDownloadPeer) ? 0 : 500;
+    nodes[1].handshakeDelay = nodes[2].handshakeDelay = (mutedIsDownloadPeer) ? 500 : 0;
+
+    for (size_t i = 1; announceBlocks && i < n; i++) {
+        nodes[i].announceBlocks = 1;
+        nodes[i].served = calloc(_testChain.count, 1);
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        if (! _testNodeStart(&nodes[i])) break;
+        started++;
+        memset(&peers[i], 0, sizeof(peers[i]));
+        peers[i].address.u16[5] = 0xffff;
+        peers[i].address.u8[12] = 127, peers[i].address.u8[15] = 1;
+        peers[i].port = nodes[i].port;
+        peers[i].services = BW_TEST_NODE_SERVICES;
+        peers[i].timestamp = (uint64_t)time(NULL);
+    }
+
+    if (started < n) r = 0, fprintf(stderr, "\n***FAILED*** %s: couldn't start the test nodes\n", __func__);
+    snprintf(muted, sizeof(muted), "127.0.0.1:%u", nodes[0].port);
+
+    // the wallet was created with the genesis block, so every header waits for its filter to be checked
+    BRPeerManager *manager = BRPeerManagerNew(params, wallet, start, NULL, 0, NULL, 0, BLOOM_DEFAULT_FALSEPOSITIVE_RATE);
+
+    _testSynced = 0, _testSyncError = 0;
+    BRPeerManagerSetCallbacks(manager, NULL, _testNoop, _testSyncStopped, _testNoop, _testSaveBlocks, _testSavePeers,
+                              _testReachable, NULL);
+    BWPeerManagerSetHeaderWindowTest(manager, window);
+    BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
+    BWPeerManagerSetSyncMode(manager, BWSyncModeCompactFilters);
+    _testPublished = 0, _testPublishError = 0;
+    if (r) BRPeerManagerConnect(manager);
+
+    for (int t = 0; r && t < BW_TEST_SYNC_SECONDS*10; t++) {
+        if (strcmp(BRPeerManagerDownloadPeerName(manager), muted) == 0) mutedWasDownloadPeer = 1;
+
+        if (publish == 1 && _testSynced && BRPeerManagerLastBlockHeight(manager) == _testTip &&
+            BWPeerManagerCompactFilterPeerCount(manager) == n) {
+            uint8_t buf[128];
+            BRTransaction *tx = BRTransactionParse(buf, _testRelayTx(buf, 0x7fffffff)); // never relayed back
+
+            // the nodes ignore it, so every peer it went to must time out, while they reply with the new block's
+            // filter headers and filter
+            publish = 2;
+            BRPeerManagerPublishTx(manager, tx, NULL, _testPublishDone);
+            _testTip = BW_TEST_CHAIN_LENGTH;
+        }
+
+        if (_testSynced && BRPeerManagerLastBlockHeight(manager) == BW_TEST_CHAIN_LENGTH &&
+            (publish == 0 || _testPublished)) break;
+        if (_testSyncError) _testSyncError = 0, BRPeerManagerConnect(manager); // a node dropped, try again
+        usleep(100000);
+    }
+
+    if (r && publish == 1) r = 0, fprintf(stderr, "\n***FAILED*** %s: the tx wasn't published\n", __func__);
+
+    if (r && publish && (! _testPublished || _testPublishError != ETIMEDOUT))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s: tx publish %s\n", __func__,
+                       (_testPublished) ? strerror(_testPublishError) : "never timed out");
+
+    if (r && ! publish && mutedWasDownloadPeer != mutedIsDownloadPeer)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): the muted node %s the download peer\n", __func__,
+                       mutedIsDownloadPeer, (mutedWasDownloadPeer) ? "was" : "wasn't");
+
+    if (r && BRPeerManagerLastBlockHeight(manager) != BW_TEST_CHAIN_LENGTH)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): synced to %"PRIu32" of %d\n", __func__, mutedIsDownloadPeer,
+                       BRPeerManagerLastBlockHeight(manager), BW_TEST_CHAIN_LENGTH);
+
+    size_t txCount = BRWalletTransactions(wallet, NULL, 0);
+    BRTransaction *txs[txCount ? txCount : 1];
+
+    txCount = BRWalletTransactions(wallet, txs, txCount);
+    if (r && txCount != w)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %zu wallet transactions\n", __func__, mutedIsDownloadPeer,
+                       txCount);
+
+    for (size_t i = 0; r && i < txCount; i++) {
+        size_t j;
+
+        for (j = 0; j < w && txs[i]->blockHeight != _testWalletHeights[j]; j++);
+        if (j == w) r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): transaction at height %"PRIu32"\n", __func__,
+                                   mutedIsDownloadPeer, txs[i]->blockHeight);
+    }
+
+    if (r && BRWalletBalance(wallet) != w*5000000000ULL)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): balance\n", __func__, mutedIsDownloadPeer);
+
+    if (r && (BWPeerManagerPendingHeadersPeakTest(manager) > window ||
+              BWPeerManagerPendingHeadersPeakTest(manager) < BW_MAX_CFHEADERS_REQUEST))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %zu pending headers at most\n", __func__, mutedIsDownloadPeer,
+                       BWPeerManagerPendingHeadersPeakTest(manager));
+
+    for (size_t i = 0; r && i < n; i++) { // a block announced mid download mustn't start a second header stream
+        for (size_t h = 0; nodes[i].served && h < _testChain.count; h++) {
+            if (nodes[i].served[h] > 1)
+                r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): headers from height %zu sent %d times\n", __func__,
+                               mutedIsDownloadPeer, h, nodes[i].served[h]);
+        }
+    }
+
+    BRPeerManagerDisconnect(manager);
+    BRPeerManagerFree(manager);
+
+    for (size_t i = 0; i < started; i++) {
+        nodes[i].stop = 1;
+        pthread_join(nodes[i].thread, NULL);
+        close(nodes[i].fd);
+        free(nodes[i].served);
+    }
+
+    BRWalletFree(wallet);
+    return r;
+}
+
+int BWPeerManagerCompactFilterNodeTests()
+{
+    int r = 1;
+    UInt512 seed = UINT512_ZERO;
+    BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
+    uint32_t start = (uint32_t)time(NULL) - 150*(BW_TEST_CHAIN_LENGTH + 1) - 24*60*60;
+
+    _testBuildChain(wallet, start); // pays this wallet's addresses, which each sync's new wallet has too
+    BRWalletFree(wallet);
+
+    static const char *noSeeds[] = { NULL };
+    BRCheckPoint genesis = { 0, UInt256Reverse(_testChain.hashes[0]), start, BW_TEST_POW_LIMIT };
+    BRChainParams params = { noSeeds, 19444, BRMainNetParams.magicNumber, 0, _testVerifyDifficulty, &genesis, 1, NULL, 0,
+                             NULL, BW_TEST_POW_LIMIT };
+
+    // the muted node's reply timeout must survive relayed transactions
+    if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 0)) r = 0;
+    // another connected peer takes over from the muted download peer
+    if (! _testNodeSync(&params, start, 1, BW_TEST_WINDOW, 0, 0)) r = 0;
+    // a window that never fills, so no pause merges a duplicate header stream back into one
+    if (! _testNodeSync(&params, start, 0, BW_TEST_CHAIN_LENGTH + 1, 1, 0)) r = 0;
+    // a tx the network never relays back times out, while compact filter replies keep arriving
+    if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 1)) r = 0;
+    _testFreeChain();
     return r;
 }
 
@@ -3632,6 +4282,8 @@ int BRRunTests()
     printf("%s\n", (BWCompactFilterSyncTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWPeerManagerSyncModeTests...       ");
     printf("%s\n", (BWPeerManagerSyncModeTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWPeerManagerCompactFilterNodeTests... ");
+    printf("%s\n", (BWPeerManagerCompactFilterNodeTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPeerManagerTests...               ");
     printf("%s\n", (BRPeerManagerTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPaymentProtocolTests...           ");

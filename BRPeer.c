@@ -123,6 +123,12 @@ typedef struct {
     int (*networkIsReachable)(void *info);
     void (*threadCleanup)(void *info);
     int cfMode; // compact filter (BIP157) mode, see BWPeerSetCompactFilterMode()
+    volatile int cfHeadersPaused; // see BWPeerSetHeaderSyncPaused()
+    int cfHeadersSkipped; // a full batch arrived while paused, its next batch wasn't requested
+    UInt256 cfSkippedLocators[2]; // the getheaders locators that next batch needs
+    volatile int cfHeadersRequested; // a getheaders is unanswered or skipped, its reply chains on to the chain tip
+    pthread_mutex_t cfHeaderLock; // for cfHeadersPaused and the skipped batch, the caller pauses from any thread
+    uint32_t powLimit; // see BWPeerSetPowLimit(), 0 for BRMerkleBlockIsValid()'s limit
     UInt256 lastHeaderHash; // last header passed to relayedBlock in compact filter mode, used as getheaders locator
     void (*relayedCfcheckpt)(void *info, UInt256 stopHash, const UInt256 filterHeaders[], size_t count);
     void (*relayedCfheaders)(void *info, UInt256 stopHash, UInt256 prevFilterHeader, const UInt256 filterHashes[],
@@ -357,7 +363,10 @@ static int _BRPeerAcceptInvMessage(BRPeer *peer, const uint8_t *msg, size_t msgL
         }
         else {
             if (ctx->cfMode) { // new blocks are fetched as headers, then filters, see BWPeerSetCompactFilterMode()
-                if (blockCount > 0 && ! UInt256IsZero(ctx->lastHeaderHash)) {
+                // a header download that's still under way reaches the new block itself, a second getheaders from
+                // lastHeaderHash would start another stream of the same batches
+                if (blockCount > 0 && ! UInt256IsZero(ctx->lastHeaderHash) && ! ctx->cfHeadersPaused &&
+                    ! ctx->cfHeadersRequested) {
                     BRPeerSendGetheaders(peer, &ctx->lastHeaderHash, 1, UINT256_ZERO);
                 }
 
@@ -482,7 +491,7 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
         for (size_t i = 0; r && i < count; i++) {
             BRMerkleBlock *block = BRMerkleBlockParse(&msg[off + 81*i], 81);
 
-            if (! BRMerkleBlockIsValid(block, (uint32_t)now)) {
+            if (! BWMerkleBlockIsValidPow(block, (uint32_t)now, ctx->powLimit)) {
                 peer_log(peer, "invalid block header: %s", u256hex(block->blockHash));
                 BRMerkleBlockFree(block);
                 r = 0;
@@ -494,12 +503,22 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
             }
         }
 
+        if (r && count < BW_MAX_CFHEADERS_REQUEST) ctx->cfHeadersRequested = 0; // caught up with this peer's chain
+
         if (r && count >= BW_MAX_CFHEADERS_REQUEST) {
             UInt256 locators[2];
 
             BRSHA256_2(&locators[0], &msg[off + 81*(count - 1)], 80);
             BRSHA256_2(&locators[1], &msg[off], 80);
-            BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
+            pthread_mutex_lock(&ctx->cfHeaderLock);
+
+            if (ctx->cfHeadersPaused) { // requested once resumed, see BWPeerSetHeaderSyncPaused()
+                ctx->cfHeadersSkipped = ctx->cfHeadersRequested = 1;
+                memcpy(ctx->cfSkippedLocators, locators, sizeof(locators));
+            }
+            else BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
+
+            pthread_mutex_unlock(&ctx->cfHeaderLock);
         }
     }
     else {
@@ -533,7 +552,7 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
             for (size_t i = 0; r && i < count; i++) {
                 BRMerkleBlock *block = BRMerkleBlockParse(&msg[off + 81*i], 81);
                 
-                if (! BRMerkleBlockIsValid(block, (uint32_t)now)) {
+                if (! BWMerkleBlockIsValidPow(block, (uint32_t)now, ctx->powLimit)) {
                     peer_log(peer, "invalid block header: %s", u256hex(block->blockHash));
                     BRMerkleBlockFree(block);
                     r = 0;
@@ -749,7 +768,7 @@ static int _BRPeerAcceptMerkleblockMessage(BRPeer *peer, const uint8_t *msg, siz
         peer_log(peer, "malformed merkleblock message with length: %zu", msgLen);
         r = 0;
     }
-    else if (! BRMerkleBlockIsValid(block, (uint32_t)time(NULL))) {
+    else if (! BWMerkleBlockIsValidPow(block, (uint32_t)time(NULL), ctx->powLimit)) {
         peer_log(peer, "invalid merkleblock: %s", u256hex(block->blockHash));
         BRMerkleBlockFree(block);
         block = NULL;
@@ -977,7 +996,7 @@ static int _BWPeerAcceptBlockMessage(BRPeer *peer, const uint8_t *msg, size_t ms
         return 0;
     }
 
-    if (! BRMerkleBlockIsValid(block->header, (uint32_t)time(NULL))) {
+    if (! BWMerkleBlockIsValidPow(block->header, (uint32_t)time(NULL), ctx->powLimit)) {
         peer_log(peer, "invalid block: %s", u256hex(block->header->blockHash));
         BWFullBlockFree(block);
         return 0;
@@ -1269,6 +1288,7 @@ BRPeer *BRPeerNew(uint32_t magicNumber)
     ctx->disconnectTime = DBL_MAX;
     ctx->socket = -1;
     ctx->threadCleanup = _dummyThreadCleanup;
+    pthread_mutex_init(&ctx->cfHeaderLock, NULL);
     return &ctx->peer;
 }
 
@@ -1607,6 +1627,7 @@ void BRPeerSendGetheaders(BRPeer *peer, const UInt256 locators[], size_t locator
     if (locatorsCount > 0) {
         peer_log(peer, "calling getheaders with %zu locators: [%s,%s %s]", locatorsCount, u256hex(locators[0]),
                  (locatorsCount > 2 ? " ...," : ""), (locatorsCount > 1 ? u256hex(locators[locatorsCount - 1]) : ""));
+        if (((BRPeerContext *)peer)->cfMode) ((BRPeerContext *)peer)->cfHeadersRequested = 1;
         BRPeerSendMessage(peer, msg, off, MSG_GETHEADERS);
     }
 }
@@ -1739,6 +1760,29 @@ int BWPeerCompactFilterMode(BRPeer *peer)
     return ((BRPeerContext *)peer)->cfMode;
 }
 
+int BWPeerSetHeaderSyncPaused(BRPeer *peer, int paused)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    int resumed = 0;
+
+    pthread_mutex_lock(&ctx->cfHeaderLock);
+    ctx->cfHeadersPaused = (paused != 0);
+
+    if (! paused && ctx->cfHeadersSkipped) { // request the batch that was skipped while paused
+        ctx->cfHeadersSkipped = 0;
+        BRPeerSendGetheaders(peer, ctx->cfSkippedLocators, 2, UINT256_ZERO);
+        resumed = 1;
+    }
+
+    pthread_mutex_unlock(&ctx->cfHeaderLock);
+    return resumed;
+}
+
+void BWPeerSetPowLimit(BRPeer *peer, uint32_t powLimit)
+{
+    ((BRPeerContext *)peer)->powLimit = powLimit;
+}
+
 void BWPeerSetCompactFilterCallbacks(BRPeer *peer,
                                      void (*relayedCfcheckpt)(void *info, UInt256 stopHash,
                                                               const UInt256 filterHeaders[], size_t count),
@@ -1821,6 +1865,7 @@ void BRPeerFree(BRPeer *peer)
     if (ctx->knownTxHashSet) BRSetFree(ctx->knownTxHashSet);
     if (ctx->pongInfo) array_free(ctx->pongInfo);
     if (ctx->pongCallback) array_free(ctx->pongCallback);
+    pthread_mutex_destroy(&ctx->cfHeaderLock);
     free(ctx);
 }
 

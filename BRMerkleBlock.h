@@ -91,6 +91,10 @@ BRMerkleBlock *BWMerkleBlockFromTxHashes(const BRMerkleBlock *header, const UInt
 // target is correct for the block's height in the chain - use BRMerkleBlockVerifyDifficulty() for that
 int BRMerkleBlockIsValid(const BRMerkleBlock *block, uint32_t currentTime);
 
+// BRMerkleBlockIsValid() with the chain's highest allowed difficulty target, see BRChainParams powLimit. 0 is Litecoin's
+// mainnet and testnet limit, 0x1e0fffff, the one BRMerkleBlockIsValid() uses
+int BWMerkleBlockIsValidPow(const BRMerkleBlock *block, uint32_t currentTime, uint32_t powLimit);
+
 // true if the given tx hash is known to be included in the block
 int BRMerkleBlockContainsTxHash(const BRMerkleBlock *block, UInt256 txHash);
 

@@ -54,11 +54,47 @@ typedef struct {
     size_t checkpointsCount;
     const BWFilterCheckPoint *filterCheckpoints; // sorted by height, may be NULL
     size_t filterCheckpointsCount;
+    const char * const *backupPeers; // NULL terminated array of hardcoded peer ips, used without the api, may be NULL
+    uint32_t powLimit; // highest difficulty target a header may have, in compact format, 0 for 0x1e0fffff
 } BRChainParams;
 
 static const char *BRMainNetDNSSeeds[] = {
     "dnsseed.litecoinpool.org.", "seed-a.litecoin.loshan.co.uk.", "dnsseed.thrasher.io.",
     "dnsseed.koin-project.com.", "dnsseed.litecointools.com.", NULL};
+
+// hardcoded mainnet peers, the backup for when the api (BRPeerManagerSetApiPeers) is unavailable or its peers don't
+// work. Mainnet crawl, 2026-11-22: 381 reachable IPv4 nodes on the standard port, 29 advertising
+// NODE_NETWORK|NODE_BLOOM. These are the ones that also returned a merkleblock for a loaded bloom filter in most of
+// the repeat runs, except 24.99.84.12, which passed but identifies itself as /Satoshi:0.13.2/. Newer software
+// first, since all get the same timestamp and peer selection favors the front of the list.
+static const char *BRMainNetBackupPeers[] = {
+    "86.107.187.54",
+    "31.7.59.196",
+    "70.63.170.86",
+    "193.164.140.87",
+    "31.172.68.217",
+    "213.141.198.207",
+    "37.187.135.199",
+    "77.247.178.158",
+    "51.75.147.82",
+    "147.182.167.48",
+    "152.42.139.133",
+    "162.19.204.41",
+    "91.121.62.2",
+    "193.198.34.24",
+    "77.42.113.13",
+    "81.78.153.250",
+    "46.4.105.19",
+    "78.46.46.22",
+    "95.216.118.33",
+    "212.92.101.189",
+    "5.189.187.89",
+    "95.216.21.47",
+    "97.181.180.4",
+    "54.38.92.54",
+    "54.38.222.61",
+    "92.75.134.75",
+    NULL};
 
 static const char *BRTestNetDNSSeeds[] = {
     "testnet-seed.ltc.xurious.com.", "seed-b.litecoin.loshan.co.uk.", "dnsseed-testnet.thrasher.io.", NULL
@@ -242,7 +278,9 @@ static const BRChainParams BRMainNetParams = {
     BRMainNetCheckpoints,
     sizeof(BRMainNetCheckpoints) / sizeof(*BRMainNetCheckpoints),
     BWMainNetFilterCheckpoints,
-    sizeof(BWMainNetFilterCheckpoints) / sizeof(*BWMainNetFilterCheckpoints)};
+    sizeof(BWMainNetFilterCheckpoints) / sizeof(*BWMainNetFilterCheckpoints),
+    BRMainNetBackupPeers,
+    0x1e0fffff}; // powLimit
 
 static const BRChainParams BRTestNetParams = {
     BRTestNetDNSSeeds,
@@ -253,6 +291,8 @@ static const BRChainParams BRTestNetParams = {
     BRTestNetCheckpoints,
     sizeof(BRTestNetCheckpoints) / sizeof(*BRTestNetCheckpoints),
     BWTestNetFilterCheckpoints,
-    sizeof(BWTestNetFilterCheckpoints) / sizeof(*BWTestNetFilterCheckpoints)};
+    sizeof(BWTestNetFilterCheckpoints) / sizeof(*BWTestNetFilterCheckpoints),
+    NULL,       // backupPeers, the mainnet ones don't serve testnet
+    0x1e0fffff}; // powLimit
 
 #endif // BRChainParams_h
