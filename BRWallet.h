@@ -162,7 +162,8 @@ int BRWalletRegisterTransaction(BRWallet *wallet, BRTransaction *tx);
 // removes a tx from the wallet and calls BRTransactionFree() on it, along with any tx that depend on its outputs
 void BRWalletRemoveTransaction(BRWallet *wallet, UInt256 txHash);
 
-// returns the transaction with the given hash if it's been registered in the wallet
+// returns the transaction with the given hash if it's been registered in the wallet, NULL for the all-zero hash a
+// coinbase input refers to
 BRTransaction *BRWalletTransactionForHash(BRWallet *wallet, UInt256 txHash);
 
 // true if no previous wallet transaction spends any of the given transaction's inputs, and no inputs are invalid

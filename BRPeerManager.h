@@ -48,6 +48,26 @@ void BRPeerManagerSetCallbacks(BRPeerManager *manager, void *info,
 // human-readable string with no dynamic/sensitive content, safe to log as-is.
 void BRPeerManagerSetIntegrityWarningCallback(BRPeerManager *manager, void (*integrityWarning)(void *info, const char *warning));
 
+typedef struct {
+    uint32_t forkHeight;   // height of the last block both branches share
+    uint32_t oldTipHeight; // main chain tip before the reorg
+    UInt256 oldTipHash;
+    uint32_t newTipHeight; // tip of the branch switched to. in compact filter mode its blocks are checked after this,
+    UInt256 newTipHash;    // so BRPeerManagerLastBlockHeight() is forkHeight until they are
+    uint32_t depth;        // blocks disconnected from the old main chain, oldTipHeight - forkHeight
+    BWSyncMode syncMode;   // sync mode in use when the reorg happened
+    int isSyncing;         // true if the chain download wasn't complete when the reorg happened
+    const UInt256 *unconfirmedTxHashes; // wallet transactions confirmed above forkHeight, now unconfirmed
+    size_t unconfirmedTxCount;
+} BWReorgEvent;
+
+// optional: called once for each chain reorganization the manager switches to, in either sync mode. info is the info
+// pointer passed to BRPeerManagerSetCallbacks(). event and its unconfirmedTxHashes are only valid during the call. it's
+// called without the manager lock held, so the callback may call BRPeerManager functions. wallet transactions that
+// confirm again on the new branch are reported through txStatusUpdate and the wallet's callbacks, after this. not
+// called for a fork that's ignored: at or below the last block checkpoint, or no taller than the main chain
+void BWPeerManagerSetReorgCallback(BRPeerManager *manager, void (*reorgDetected)(void *info, const BWReorgEvent *event));
+
 void BRPeerManagerSetFixedPeer(BRPeerManager *manager, UInt128 address, uint16_t port);
 
 // sets the preferred peers, replacing any set earlier. core doesn't make http requests, so the app fetches these from

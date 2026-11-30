@@ -135,6 +135,7 @@ typedef struct {
                              size_t count);
     void (*relayedCfilter)(void *info, UInt256 blockHash, const uint8_t *filter, size_t filterLen);
     void (*relayedFullBlock)(void *info, BWFullBlock *block);
+    void (*blockAnnounced)(void *info); // see BWPeerSetBlockAnnouncedCallback()
     void **volatile pongInfo;
     void (**volatile pongCallback)(void *info, int success);
     void *volatile mempoolInfo;
@@ -365,8 +366,11 @@ static int _BRPeerAcceptInvMessage(BRPeer *peer, const uint8_t *msg, size_t msgL
             if (ctx->cfMode) { // new blocks are fetched as headers, then filters, see BWPeerSetCompactFilterMode()
                 // a header download that's still under way reaches the new block itself, a second getheaders from
                 // lastHeaderHash would start another stream of the same batches
-                if (blockCount > 0 && ! UInt256IsZero(ctx->lastHeaderHash) && ! ctx->cfHeadersPaused &&
-                    ! ctx->cfHeadersRequested) {
+                if (blockCount > 0 && ctx->blockAnnounced && ! ctx->cfHeadersPaused && ! ctx->cfHeadersRequested) {
+                    ctx->blockAnnounced(ctx->info); // requested with the caller's chain locators
+                }
+                else if (blockCount > 0 && ! UInt256IsZero(ctx->lastHeaderHash) && ! ctx->cfHeadersPaused &&
+                         ! ctx->cfHeadersRequested) {
                     BRPeerSendGetheaders(peer, &ctx->lastHeaderHash, 1, UINT256_ZERO);
                 }
 
@@ -1798,6 +1802,11 @@ void BWPeerSetCompactFilterCallbacks(BRPeer *peer,
     ctx->relayedCfheaders = relayedCfheaders;
     ctx->relayedCfilter = relayedCfilter;
     ctx->relayedFullBlock = relayedFullBlock;
+}
+
+void BWPeerSetBlockAnnouncedCallback(BRPeer *peer, void (*blockAnnounced)(void *info))
+{
+    ((BRPeerContext *)peer)->blockAnnounced = blockAnnounced;
 }
 
 void BWPeerSendGetcfcheckpt(BRPeer *peer, UInt256 stopHash)

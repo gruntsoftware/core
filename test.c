@@ -57,6 +57,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <pthread.h>
 
 #ifdef __ANDROID__
@@ -3193,11 +3194,15 @@ size_t BWPeerManagerPendingHeadersPeakTest(BRPeerManager *manager);
 #define BW_TEST_POW_LIMIT    0x207fffff // regtest
 #define BW_TEST_WINDOW       2500       // headers waiting for filter checks, at most
 #define BW_TEST_SYNC_SECONDS 240
-#define BW_TEST_NODE_SERVICES (SERVICES_NODE_NETWORK | 0x08 | BW_SERVICES_NODE_COMPACT_FILTERS) // 0x08 is witness
+#define BW_TEST_NODE_SERVICES (SERVICES_NODE_NETWORK | SERVICES_NODE_BLOOM | 0x08 | BW_SERVICES_NODE_COMPACT_FILTERS)
+                                                         // 0x08 is witness
 
 static const uint32_t _testWalletHeights[] = { 1500, 3300, 4550 }; // the last is past the last filter checkpoint
+#define BW_TEST_FORK_HEIGHT  4540 // branch B shares chain A up to here
+#define BW_TEST_BRANCH_EXTRA 2    // branch B is this many blocks taller
+static const uint32_t _testBranchHeights[] = { 1500, 3300, 4570 }; // branch B pays the third address later
 
-static struct {
+typedef struct {
     size_t count; // blocks, including the genesis block at height 0
     uint8_t (*headers)[80];
     UInt256 *hashes;
@@ -3206,7 +3211,11 @@ static struct {
     uint8_t **filters;
     size_t *filterLens;
     UInt256 *filterHashes, *filterHeaders;
-} _testChain;
+} BWTestChain;
+
+static BWTestChain _testChainA, _testChainB; // B is a taller branch of A, for reorgs
+static BWTestChain *volatile _testServing = &_testChainA; // the chain the test nodes serve, and the builder mines
+#define _testChain (*_testServing)
 
 typedef struct {
     int fd; // listening socket
@@ -3222,12 +3231,18 @@ typedef struct {
 
 static volatile int _testSynced, _testSyncError, _testPublished, _testPublishError;
 static volatile size_t _testTip; // the nodes' chain tip, below the last block until it's announced
+static volatile size_t _testHeadersServed; // headers sent by every node, in headers messages
 
 static void _testPublishDone(void *info, int error) { _testPublishError = error, _testPublished = 1; }
 
 static void _testSyncStopped(void *info, int error) { if (error == 0) _testSynced = 1; else _testSyncError = error; }
 static void _testNoop(void *info) {}
-static void _testSaveBlocks(void *info, int replace, BRMerkleBlock *blocks[], size_t count) {}
+static volatile uint32_t _testReplacedTop; // the newest block of the last saveBlocks that replaced the saved chain
+
+static void _testSaveBlocks(void *info, int replace, BRMerkleBlock *blocks[], size_t count)
+{
+    if (replace && count > 0) _testReplacedTop = blocks[0]->height;
+}
 static void _testSavePeers(void *info, int replace, const BRPeer peers[], size_t count) {}
 static int _testReachable(void *info) { return 1; }
 static int _testVerifyDifficulty(const BRMerkleBlock *block, const BRSet *blockSet) { return 1; }
@@ -3296,17 +3311,8 @@ static void _testFreeChain(void)
     memset(&_testChain, 0, sizeof(_testChain));
 }
 
-// mines the test chain from time start, paying the wallet's first receive addresses at _testWalletHeights
-static void _testBuildChain(BRWallet *wallet, uint32_t start)
+static void _testAllocChain(size_t n)
 {
-    size_t n = BW_TEST_CHAIN_LENGTH + 1, w = sizeof(_testWalletHeights)/sizeof(*_testWalletHeights);
-    BRAddress addrs[w];
-    uint8_t walletScripts[w][42];
-    size_t walletLens[w];
-    UInt256 prev = UINT256_ZERO, prevFilterHeader = UINT256_ZERO;
-
-    BRWalletUnusedAddrs(wallet, addrs, (uint32_t)w, 0);
-    for (size_t i = 0; i < w; i++) walletLens[i] = BRAddressScriptPubKey(walletScripts[i], 42, addrs[i].s);
     _testChain.count = n;
     _testChain.headers = calloc(n, sizeof(*_testChain.headers));
     _testChain.hashes = calloc(n, sizeof(UInt256));
@@ -3316,20 +3322,36 @@ static void _testBuildChain(BRWallet *wallet, uint32_t start)
     _testChain.filterLens = calloc(n, sizeof(size_t));
     _testChain.filterHashes = calloc(n, sizeof(UInt256));
     _testChain.filterHeaders = calloc(n, sizeof(UInt256));
+}
 
-    for (uint32_t h = 0; h < n; h++) {
+// mines heights from to count - 1 of the chain the builder is on, from time start, paying the wallet's first receive
+// addresses at heights. salt changes the timestamps, so a branch gets its own block hashes
+static void _testBuildChain(BRWallet *wallet, uint32_t start, const uint32_t heights[], size_t w, size_t from,
+                            uint32_t salt)
+{
+    size_t n = _testChain.count;
+    BRAddress addrs[w];
+    uint8_t walletScripts[w][42];
+    size_t walletLens[w];
+    UInt256 prev = (from > 0) ? _testChain.hashes[from - 1] : UINT256_ZERO;
+    UInt256 prevFilterHeader = (from > 0) ? _testChain.filterHeaders[from - 1] : UINT256_ZERO;
+
+    BRWalletUnusedAddrs(wallet, addrs, (uint32_t)w, 0);
+    for (size_t i = 0; i < w; i++) walletLens[i] = BRAddressScriptPubKey(walletScripts[i], 42, addrs[i].s);
+
+    for (uint32_t h = (uint32_t)from; h < n; h++) {
         uint8_t script[25], hd[81], *s = script, *hdr = _testChain.headers[h];
         size_t sLen = _testP2pkh(script, h), i;
         UInt256 txid;
 
-        for (i = 0; i < w && _testWalletHeights[i] != h; i++);
+        for (i = 0; i < w && heights[i] != h; i++);
         if (i < w) s = walletScripts[i], sLen = walletLens[i];
         _testChain.txLens[h] = _testCoinbase(_testChain.txs[h], h, s, sLen);
         BRSHA256_2(&txid, _testChain.txs[h], _testChain.txLens[h]);
         UInt32SetLE(&hdr[0], 0x20000000);
         UInt256Set(&hdr[4], prev);
         UInt256Set(&hdr[36], txid);
-        UInt32SetLE(&hdr[68], start + 150*h);
+        UInt32SetLE(&hdr[68], start + 150*h + salt);
         UInt32SetLE(&hdr[72], BW_TEST_POW_LIMIT);
 
         for (uint32_t nonce = 0;; nonce++) { // about 2 tries at this limit
@@ -3359,10 +3381,75 @@ static void _testBuildChain(BRWallet *wallet, uint32_t start)
     }
 }
 
+// chain A, and branch B: A's blocks up to BW_TEST_FORK_HEIGHT, then its own, BW_TEST_BRANCH_EXTRA blocks taller. the
+// nodes serve A until a test switches _testServing
+static void _testBuildChains(BRWallet *wallet, uint32_t start)
+{
+    size_t n = BW_TEST_CHAIN_LENGTH + 1, w = sizeof(_testWalletHeights)/sizeof(*_testWalletHeights);
+
+    _testServing = &_testChainA;
+    _testAllocChain(n);
+    _testBuildChain(wallet, start, _testWalletHeights, w, 0, 0);
+    _testServing = &_testChainB;
+    _testAllocChain(n + BW_TEST_BRANCH_EXTRA);
+
+    for (size_t h = 0; h <= BW_TEST_FORK_HEIGHT; h++) {
+        memcpy(_testChainB.headers[h], _testChainA.headers[h], 80);
+        _testChainB.hashes[h] = _testChainA.hashes[h];
+        memcpy(_testChainB.txs[h], _testChainA.txs[h], _testChainA.txLens[h]);
+        _testChainB.txLens[h] = _testChainA.txLens[h];
+        _testChainB.filters[h] = malloc(_testChainA.filterLens[h]);
+        memcpy(_testChainB.filters[h], _testChainA.filters[h], _testChainA.filterLens[h]);
+        _testChainB.filterLens[h] = _testChainA.filterLens[h];
+        _testChainB.filterHashes[h] = _testChainA.filterHashes[h];
+        _testChainB.filterHeaders[h] = _testChainA.filterHeaders[h];
+    }
+
+    _testBuildChain(wallet, start, _testBranchHeights, w, BW_TEST_FORK_HEIGHT + 1, 1);
+    _testServing = &_testChainA;
+}
+
 static size_t _testHeightOf(UInt256 hash)
 {
     for (size_t h = _testChain.count; h > 0; h--) if (UInt256Eq(_testChain.hashes[h - 1], hash)) return h - 1;
     return SIZE_MAX;
+}
+
+// bytes a node thread read from its connection while a send waited. a real node reads and writes independently, so the
+// node sockets are non-blocking: a send that would block reads instead, and the peer, blocked sending to the node while
+// it holds the manager lock, never waits on the node
+static __thread uint8_t *_testInBuf;
+static __thread size_t _testInLen, _testInCap;
+
+static int _testSendAll(int fd, const uint8_t *buf, size_t len)
+{
+    for (size_t off = 0; off < len;) {
+        ssize_t n = send(fd, &buf[off], len - off, MSG_NOSIGNAL);
+        struct pollfd p = { fd, POLLIN | POLLOUT, 0 };
+
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return 0;
+        if (poll(&p, 1, 1000) < 0 && errno != EINTR) return 0;
+
+        if (p.revents & POLLIN) {
+            uint8_t b[4096];
+            ssize_t r = recv(fd, b, sizeof(b), 0);
+
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return 0;
+
+            if (r > 0) {
+                if (_testInLen + (size_t)r > _testInCap) {
+                    _testInCap = (_testInLen + (size_t)r)*2;
+                    _testInBuf = realloc(_testInBuf, _testInCap);
+                }
+
+                memcpy(&_testInBuf[_testInLen], b, (size_t)r);
+                _testInLen += (size_t)r;
+            }
+        }
+    }
+
+    return 1;
 }
 
 static int _testSend(int fd, const char *type, const uint8_t *payload, size_t len)
@@ -3376,25 +3463,24 @@ static int _testSend(int fd, const char *type, const uint8_t *payload, size_t le
     UInt32SetLE(&hdr[16], (uint32_t)len);
     BRSHA256_2(&h, payload, len);
     memcpy(&hdr[20], h.u8, 4);
-    if (send(fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != sizeof(hdr)) return 0;
-
-    for (size_t off = 0; off < len;) {
-        ssize_t n = send(fd, &payload[off], len - off, MSG_NOSIGNAL);
-
-        if (n <= 0) return 0;
-        off += (size_t)n;
-    }
-
-    return 1;
+    return _testSendAll(fd, hdr, sizeof(hdr)) && _testSendAll(fd, payload, len);
 }
 
 static int _testRecvAll(int fd, uint8_t *buf, size_t len)
 {
-    for (size_t off = 0; off < len;) {
-        ssize_t n = recv(fd, &buf[off], len - off, 0);
+    size_t off = (len < _testInLen) ? len : _testInLen;
 
-        if (n <= 0) return 0;
-        off += (size_t)n;
+    memcpy(buf, _testInBuf, off); // what a send buffered first
+    memmove(_testInBuf, &_testInBuf[off], _testInLen - off);
+    _testInLen -= off;
+
+    while (off < len) {
+        ssize_t n = recv(fd, &buf[off], len - off, 0);
+        struct pollfd p = { fd, POLLIN, 0 };
+
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return 0;
+        if (poll(&p, 1, 1000) < 0 && errno != EINTR) return 0;
     }
 
     return 1;
@@ -3445,6 +3531,7 @@ static int _testNodeReply(BWTestNode *node, int fd, const char *type, const uint
 
         r = _testSend(fd, MSG_HEADERS, out, off);
         free(out);
+        _testHeadersServed += stop - start;
         if (node->served && start < stop && node->served[start] < UINT8_MAX) node->served[start]++;
 
         if (r && node->announceBlocks && stop - start == 2000) { // arrives before the next batch is requested
@@ -3456,6 +3543,29 @@ static int _testNodeReply(BWTestNode *node, int fd, const char *type, const uint
             r = _testSend(fd, MSG_INV, inv, sizeof(inv));
         }
 
+        return r;
+    }
+
+    if (strcmp(type, MSG_GETBLOCKS) == 0 && len >= 5) { // bloom mode: an inv of the next blocks after the locators
+        size_t count = (size_t)BRVarInt(&msg[4], len - 4, &l), h = SIZE_MAX;
+
+        for (size_t i = 0; h == SIZE_MAX && i < count && 4 + l + (i + 1)*32 <= len; i++) {
+            h = _testHeightOf(UInt256Get(&msg[4 + l + i*32]));
+        }
+
+        start = (h == SIZE_MAX) ? 1 : h + 1;
+        stop = (start + 500 <= _testTip + 1) ? start + 500 : _testTip + 1;
+        if (start >= stop) return 1;
+        out = malloc(9 + (stop - start)*36);
+        off = BRVarIntSet(out, 9, stop - start);
+
+        for (size_t i = start; i < stop; i++) {
+            UInt32SetLE(&out[off], 2), off += 4; // inv_block
+            UInt256Set(&out[off], _testChain.hashes[i]), off += 32;
+        }
+
+        r = _testSend(fd, MSG_INV, out, off);
+        free(out);
         return r;
     }
 
@@ -3514,7 +3624,19 @@ static int _testNodeReply(BWTestNode *node, int fd, const char *type, const uint
             size_t h = _testHeightOf(hash);
             uint8_t b[256];
 
-            if (invType == 2 && h != SIZE_MAX) { // a block, sent without witness data
+            if (invType == 3 && h != SIZE_MAX) { // a merkleblock matching its coinbase, then the coinbase, for bloom mode
+                UInt256 txHash;
+
+                BRSHA256_2(&txHash, _testChain.txs[h], _testChain.txLens[h]);
+                memcpy(b, _testChain.headers[h], 80);
+                UInt32SetLE(&b[80], 1); // total transactions
+                b[84] = 1; // hashes
+                UInt256Set(&b[85], txHash);
+                b[117] = 1, b[118] = 1; // flags, the one leaf is matched
+                r = _testSend(fd, MSG_MERKLEBLOCK, b, 119);
+                if (r) r = _testSend(fd, MSG_TX, _testChain.txs[h], _testChain.txLens[h]);
+            }
+            else if (invType == 2 && h != SIZE_MAX) { // a block, sent without witness data
                 memcpy(b, _testChain.headers[h], 80);
                 b[80] = 1;
                 memcpy(&b[81], _testChain.txs[h], _testChain.txLens[h]);
@@ -3544,17 +3666,19 @@ static void _testNodeServe(BWTestNode *node, int fd)
     uint32_t k = 0;
     time_t lastRelay = time(NULL);
     int handshake = 0;
-    size_t announced = _testTip;
+    UInt256 announced = _testChain.hashes[_testTip];
 
 #ifdef SO_NOSIGPIPE
     int one = 1;
 
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    _testInLen = 0;
 
     while (! node->stop) {
         struct pollfd p = { fd, POLLIN, 0 };
-        int n = poll(&p, 1, 200);
+        int n = (_testInLen > 0) ? 1 : poll(&p, 1, 200);
         uint8_t hdr[24], *msg;
         char type[13];
         uint32_t len;
@@ -3574,13 +3698,13 @@ static void _testNodeServe(BWTestNode *node, int fd)
             lastRelay = time(NULL);
         }
 
-        if (handshake && announced < _testTip) { // a new block
+        if (handshake && ! UInt256Eq(announced, _testChain.hashes[_testTip])) { // a new tip, or the tip of a new branch
             uint8_t inv[37];
 
-            announced = _testTip;
+            announced = _testChain.hashes[_testTip];
             inv[0] = 1;
             UInt32SetLE(&inv[1], 2); // inv_block
-            UInt256Set(&inv[5], _testChain.hashes[announced]);
+            UInt256Set(&inv[5], announced);
             if (! _testSend(fd, MSG_INV, inv, sizeof(inv))) break;
         }
 
@@ -3597,6 +3721,9 @@ static void _testNodeServe(BWTestNode *node, int fd)
     }
 
     close(fd);
+    free(_testInBuf);
+    _testInBuf = NULL;
+    _testInLen = _testInCap = 0;
 }
 
 static void *_testNodeThread(void *arg)
@@ -3772,6 +3899,184 @@ static int _testNodeSync(const BRChainParams *params, uint32_t start, int mutedI
     return r;
 }
 
+static BRPeerManager *_testReorgManager;
+static volatile int _testReorgs;
+static BWReorgEvent _testReorgEvent; // a copy, without unconfirmedTxHashes
+static UInt256 _testReorgTxHashes[4];
+static uint32_t _testReorgLastHeight; // BRPeerManagerLastBlockHeight() from inside the callback
+
+static void _testReorgDetected(void *info, const BWReorgEvent *event)
+{
+    size_t n = (event->unconfirmedTxCount < 4) ? event->unconfirmedTxCount : 4;
+
+    _testReorgEvent = *event;
+    _testReorgEvent.unconfirmedTxHashes = NULL;
+    memcpy(_testReorgTxHashes, event->unconfirmedTxHashes, n*sizeof(*_testReorgTxHashes));
+    _testReorgLastHeight = BRPeerManagerLastBlockHeight(_testReorgManager); // called without the lock, no deadlock
+    _testReorgs++;
+}
+
+static UInt256 _testTxHash(const BWTestChain *chain, uint32_t height)
+{
+    UInt256 h;
+
+    BRSHA256_2(&h, chain->txs[height], chain->txLens[height]);
+    return h;
+}
+
+// syncs chain A, then the nodes switch to branch B and announce its tip. the wallet's transaction at A's last wallet
+// height must end up unconfirmed, B's confirmed, the reorg callback must fire once with the fork, and in compact filter
+// mode the saved chain must be replaced from the fork point
+static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWSyncMode mode, int expectReorg)
+{
+    int r = 1, phase = 0, wait = 0;
+    UInt512 seed = UINT512_ZERO;
+    BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
+    BWTestNode nodes[3];
+    BRPeer peers[3];
+    size_t n = sizeof(nodes)/sizeof(*nodes), started = 0;
+    uint32_t newTip = BW_TEST_CHAIN_LENGTH + BW_TEST_BRANCH_EXTRA, oldTx = BW_TEST_FORK_HEIGHT + 10;
+    uint32_t newTx = _testBranchHeights[2];
+
+    memset(nodes, 0, sizeof(nodes));
+    _testServing = &_testChainA;
+    _testTip = BW_TEST_CHAIN_LENGTH;
+
+    for (size_t i = 0; i < n; i++) {
+        if (! _testNodeStart(&nodes[i])) break;
+        started++;
+        memset(&peers[i], 0, sizeof(peers[i]));
+        peers[i].address.u16[5] = 0xffff;
+        peers[i].address.u8[12] = 127, peers[i].address.u8[15] = 1;
+        peers[i].port = nodes[i].port;
+        peers[i].services = BW_TEST_NODE_SERVICES;
+        peers[i].timestamp = (uint64_t)time(NULL);
+    }
+
+    if (started < n) r = 0, fprintf(stderr, "\n***FAILED*** %s: couldn't start the test nodes\n", __func__);
+
+    BRPeerManager *manager = BRPeerManagerNew(params, wallet, start, NULL, 0, NULL, 0, BLOOM_DEFAULT_FALSEPOSITIVE_RATE);
+
+    _testReorgManager = manager;
+    _testSynced = 0, _testSyncError = 0, _testReorgs = 0, _testReplacedTop = 0;
+    BRPeerManagerSetCallbacks(manager, NULL, _testNoop, _testSyncStopped, _testNoop, _testSaveBlocks, _testSavePeers,
+                              _testReachable, NULL);
+    BWPeerManagerSetReorgCallback(manager, _testReorgDetected);
+    BWPeerManagerSetHeaderWindowTest(manager, BW_TEST_WINDOW);
+    if (mode == BWSyncModeCompactFilters) BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
+    else BRPeerManagerSetApiPeers(manager, peers, started);
+    BWPeerManagerSetSyncMode(manager, mode);
+    if (r) BRPeerManagerConnect(manager);
+
+    for (int t = 0; r && phase < 3 && t < BW_TEST_SYNC_SECONDS*10; t++) {
+        if (phase == 0 && _testSynced && BRPeerManagerLastBlockHeight(manager) == BW_TEST_CHAIN_LENGTH) {
+            _testServing = &_testChainB; // branch B from BW_TEST_FORK_HEIGHT, first as tall as A, which isn't a reorg
+            _testHeadersServed = 0;
+            phase = 1, wait = 30;
+        }
+
+        if (phase == 1 && --wait == 0) {
+            if (_testReorgs > 0 || BRPeerManagerLastBlockHeight(manager) != BW_TEST_CHAIN_LENGTH)
+                r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): reorg to a branch no taller than the chain\n",
+                               __func__, mode);
+            _testTip = newTip; // now taller, the nodes announce its tip
+            phase = 2, wait = 80;
+        }
+
+        if (phase == 2 && expectReorg && _testReorgs > 0 && BRPeerManagerLastBlockHeight(manager) == newTip) phase = 3;
+        if (phase == 2 && ! expectReorg && --wait == 0) phase = 3; // given time to (wrongly) switch
+        if (_testSyncError) _testSyncError = 0, BRPeerManagerConnect(manager); // a node dropped, try again
+        usleep(100000);
+    }
+
+    if (r && phase < 3)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %s, at height %"PRIu32", %d reorg(s)\n", __func__, mode,
+                       (phase == 0) ? "chain A didn't sync" : "branch B didn't sync", BRPeerManagerLastBlockHeight(manager),
+                       _testReorgs);
+
+    if (r && ! expectReorg) { // a fork at or below the last block checkpoint is ignored
+        BRTransaction *tx = BRWalletTransactionForHash(wallet, _testTxHash(&_testChainA, _testWalletHeights[2]));
+
+        if (_testReorgs != 0 || BRPeerManagerLastBlockHeight(manager) != BW_TEST_CHAIN_LENGTH || ! tx ||
+            tx->blockHeight != _testWalletHeights[2])
+            r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): followed a fork below the last checkpoint\n", __func__,
+                           mode);
+        expectReorg = -1; // skip the reorg checks
+    }
+
+    if (expectReorg < 0) goto done;
+
+    if (r && _testReorgs != 1) r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %d reorgs\n", __func__, mode, _testReorgs);
+
+    // the branch's headers are requested from the fork: a node that can't find the request's locators in its chain
+    // sends headers from the genesis block
+    if (r && _testHeadersServed > 1000)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %zu headers sent after the switch\n", __func__, mode,
+                       _testHeadersServed);
+
+    // bloom mode switches when the branch is first taller, compact filter mode when its header is
+    if (r && (_testReorgEvent.forkHeight != BW_TEST_FORK_HEIGHT ||
+              _testReorgEvent.oldTipHeight != BW_TEST_CHAIN_LENGTH ||
+              ! UInt256Eq(_testReorgEvent.oldTipHash, _testChainA.hashes[BW_TEST_CHAIN_LENGTH]) ||
+              _testReorgEvent.newTipHeight <= BW_TEST_CHAIN_LENGTH || _testReorgEvent.newTipHeight > newTip ||
+              ! UInt256Eq(_testReorgEvent.newTipHash, _testChainB.hashes[_testReorgEvent.newTipHeight]) ||
+              _testReorgEvent.depth != BW_TEST_CHAIN_LENGTH - BW_TEST_FORK_HEIGHT ||
+              _testReorgEvent.syncMode != mode || _testReorgEvent.isSyncing))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): reorg event fork %"PRIu32" old %"PRIu32" new %"PRIu32" depth %"
+                       PRIu32" mode %d syncing %d\n", __func__, mode, _testReorgEvent.forkHeight,
+                       _testReorgEvent.oldTipHeight, _testReorgEvent.newTipHeight, _testReorgEvent.depth,
+                       _testReorgEvent.syncMode, _testReorgEvent.isSyncing);
+
+    // A's only wallet transaction above the fork
+    oldTx = _testWalletHeights[2];
+    if (r && (_testReorgEvent.unconfirmedTxCount != 1 ||
+              ! UInt256Eq(_testReorgTxHashes[0], _testTxHash(&_testChainA, oldTx))))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): %zu unconfirmed transaction(s) in the reorg event\n", __func__,
+                       mode, _testReorgEvent.unconfirmedTxCount);
+
+    // compact filter mode checks the new branch after the switch, so lastBlock is still the fork point
+    if (r && _testReorgLastHeight != ((mode == BWSyncModeCompactFilters) ? BW_TEST_FORK_HEIGHT :
+                                      _testReorgEvent.newTipHeight))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): last block %"PRIu32" during the callback\n", __func__, mode,
+                       _testReorgLastHeight);
+
+    if (r && mode == BWSyncModeCompactFilters && _testReplacedTop < BW_TEST_FORK_HEIGHT)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): saved chain not replaced from the fork\n", __func__, mode);
+
+    BRTransaction *tx = BRWalletTransactionForHash(wallet, _testTxHash(&_testChainA, oldTx));
+
+    if (r && (! tx || tx->blockHeight != TX_UNCONFIRMED))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): chain A's transaction at %"PRIu32" %s\n", __func__, mode,
+                       oldTx, (tx) ? "still confirmed" : "missing");
+
+    tx = BRWalletTransactionForHash(wallet, _testTxHash(&_testChainB, newTx));
+    if (r && (! tx || tx->blockHeight != newTx))
+        r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): branch B's transaction at %"PRIu32" %s\n", __func__, mode,
+                       newTx, (tx) ? "at the wrong height" : "missing");
+
+    for (size_t i = 0; r && i < 2; i++) {
+        tx = BRWalletTransactionForHash(wallet, _testTxHash(&_testChainA, _testWalletHeights[i]));
+        if (! tx || tx->blockHeight != _testWalletHeights[i])
+            r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): transaction at %"PRIu32" moved\n", __func__, mode,
+                           _testWalletHeights[i]);
+    }
+
+done:
+    BRPeerManagerDisconnect(manager);
+    BRPeerManagerFree(manager);
+
+    for (size_t i = 0; i < started; i++) {
+        nodes[i].stop = 1;
+        pthread_join(nodes[i].thread, NULL);
+        close(nodes[i].fd);
+    }
+
+    _testServing = &_testChainA;
+    _testTip = BW_TEST_CHAIN_LENGTH;
+    BRWalletFree(wallet);
+    return r;
+}
+
 int BWPeerManagerCompactFilterNodeTests()
 {
     int r = 1;
@@ -3779,7 +4084,7 @@ int BWPeerManagerCompactFilterNodeTests()
     BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
     uint32_t start = (uint32_t)time(NULL) - 150*(BW_TEST_CHAIN_LENGTH + 1) - 24*60*60;
 
-    _testBuildChain(wallet, start); // pays this wallet's addresses, which each sync's new wallet has too
+    _testBuildChains(wallet, start); // pays this wallet's addresses, which each sync's new wallet has too
     BRWalletFree(wallet);
 
     static const char *noSeeds[] = { NULL };
@@ -3795,6 +4100,21 @@ int BWPeerManagerCompactFilterNodeTests()
     if (! _testNodeSync(&params, start, 0, BW_TEST_CHAIN_LENGTH + 1, 1, 0)) r = 0;
     // a tx the network never relays back times out, while compact filter replies keep arriving
     if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 1)) r = 0;
+    // a taller branch replaces the last 60 blocks, which hold one of the wallet's transactions, in both modes
+    if (! _testNodeReorg(&params, start, BWSyncModeCompactFilters, 1)) r = 0;
+    if (! _testNodeReorg(&params, start, BWSyncModeBloom, 1)) r = 0;
+
+    // with a block checkpoint above the fork, the branch is ignored
+    BRCheckPoint checkpoints[] = { genesis, { 4550, UInt256Reverse(_testChainA.hashes[4550]), start + 150*4550,
+                                              BW_TEST_POW_LIMIT } };
+    BRChainParams checkpointed = params;
+
+    checkpointed.checkpoints = checkpoints, checkpointed.checkpointsCount = 2;
+    if (! _testNodeReorg(&checkpointed, start, BWSyncModeCompactFilters, 0)) r = 0;
+    if (! _testNodeReorg(&checkpointed, start, BWSyncModeBloom, 0)) r = 0;
+    _testServing = &_testChainB;
+    _testFreeChain();
+    _testServing = &_testChainA;
     _testFreeChain();
     return r;
 }

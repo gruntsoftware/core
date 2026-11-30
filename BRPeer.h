@@ -249,6 +249,13 @@ void BWPeerSetCompactFilterCallbacks(BRPeer *peer,
                                                             size_t filterLen),
                                      void (*relayedFullBlock)(void *info, BWFullBlock *block));
 
+// in compact filter mode, called when an inv message announces a block and no header download is under way or paused,
+// instead of the peer requesting headers itself. the peer's own request uses the last header it received as the only
+// locator, which a node can't find in its chain after a reorg: it then sends headers from the genesis block. the
+// callee requests headers with BRPeerSendGetheaders() and its chain's block locators. info is the info pointer given
+// to BRPeerSetCallbacks()
+void BWPeerSetBlockAnnouncedCallback(BRPeer *peer, void (*blockAnnounced)(void *info));
+
 // requests basic filter headers at every 1000th block up to stopHash
 void BWPeerSendGetcfcheckpt(BRPeer *peer, UInt256 stopHash);
 
