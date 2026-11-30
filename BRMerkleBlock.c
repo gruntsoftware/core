@@ -367,11 +367,17 @@ static UInt256 _BRMerkleBlockRootR(const BRMerkleBlock *block, size_t *hashIdx, 
 // target is correct for the block's height in the chain - use BRMerkleBlockVerifyDifficulty() for that
 int BRMerkleBlockIsValid(const BRMerkleBlock *block, uint32_t currentTime)
 {
+    return BWMerkleBlockIsValidPow(block, currentTime, MAX_PROOF_OF_WORK);
+}
+
+int BWMerkleBlockIsValidPow(const BRMerkleBlock *block, uint32_t currentTime, uint32_t powLimit)
+{
     assert(block != NULL);
     
     // target is in "compact" format, where the most significant byte is the size of resulting value in bytes, the next
     // bit is the sign, and the remaining 23bits is the value after having been right shifted by (size - 3)*8 bits
-    static const uint32_t maxsize = MAX_PROOF_OF_WORK >> 24, maxtarget = MAX_PROOF_OF_WORK & 0x00ffffff;
+    if (powLimit == 0) powLimit = MAX_PROOF_OF_WORK;
+    const uint32_t maxsize = powLimit >> 24, maxtarget = powLimit & 0x00ffffff;
     const uint32_t size = block->target >> 24, target = block->target & 0x00ffffff;
     size_t hashIdx = 0, flagIdx = 0;
     UInt256 merkleRoot = _BRMerkleBlockRootR(block, &hashIdx, &flagIdx, 0), t = UINT256_ZERO;
@@ -387,8 +393,11 @@ int BRMerkleBlockIsValid(const BRMerkleBlock *block, uint32_t currentTime)
     if (target == 0 || target & 0x00800000 || size > maxsize || (size == maxsize && target > maxtarget)) r = 0;
     
     // only once size is in range: a header from a peer can claim any size up to 255, and decoding it at that size
-    // writes past the end of t
-    if (r && size > 3) UInt32SetLE(&t.u8[size - 3], target);
+    // writes past the end of t. the 3 bytes of target are written one at a time, so a size of 32 (a regtest limit)
+    // stays inside t
+    if (r && size > 3) {
+        t.u8[size - 3] = target & 0xff, t.u8[size - 2] = (target >> 8) & 0xff, t.u8[size - 1] = target >> 16;
+    }
     else if (r) UInt32SetLE(t.u8, target >> (3 - size)*8);
     
     for (int i = sizeof(t) - 1; r && i >= 0; i--) { // check proof-of-work

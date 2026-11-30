@@ -221,6 +221,16 @@ void BRPeerRerequestBlocks(BRPeer *peer, UInt256 fromBlock);
 void BWPeerSetCompactFilterMode(BRPeer *peer, int enabled);
 int BWPeerCompactFilterMode(BRPeer *peer);
 
+// in compact filter mode, while paused the peer doesn't request the next batch of headers after a full one, and block
+// announcements in inv messages don't trigger getheaders. resuming requests the batch skipped while paused, and returns
+// true if there was one. otherwise the caller requests headers with BRPeerSendGetheaders(). used to keep the headers
+// waiting for filter checks to a bounded window. may be called from any thread
+int BWPeerSetHeaderSyncPaused(BRPeer *peer, int paused);
+
+// highest difficulty target a header from this peer may have, see BRChainParams powLimit. 0 (the default) is Litecoin's
+// mainnet and testnet limit
+void BWPeerSetPowLimit(BRPeer *peer, uint32_t powLimit);
+
 // info is the info pointer given to BRPeerSetCallbacks()
 // void relayedCfcheckpt(void *, UInt256, const UInt256[], size_t) - called when a "cfcheckpt" message is received,
 //   with the stop hash and the filter headers at every 1000th block up to it
