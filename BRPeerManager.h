@@ -98,8 +98,9 @@ size_t BWPeerManagerSetCompactFilterApiPeers(BRPeerManager *manager, const BRPee
 //   SERVICES_NODE_BLOOM, or they're disconnected after the handshake
 // - changing mode disconnects the connected peers the new mode doesn't use, and new peers are connected in their
 //   place. the download peer, and so the active mode, changes at the next download peer selection
-// NOTE: compact filter sync is being built in stages. until filter download and matching land, compact filter mode
-// syncs block headers only and finds no wallet transactions in blocks, so apps should keep BWSyncModeBloom
+// - compact filter mode downloads every block filter since a week before the wallet's earliest key time, about
+//   0.5-4 KB per recent block, plus each block that matches. wallet scripts are matched on the device, so peers see
+//   which blocks it fetches but not the wallet's addresses. neither mode sees MWEB outputs
 void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode);
 
 // the mode set with BWPeerManagerSetSyncMode()
