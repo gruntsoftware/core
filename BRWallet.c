@@ -890,7 +890,8 @@ BRTransaction *BRWalletTransactionForHash(BRWallet *wallet, UInt256 txHash)
     BRTransaction *tx;
     
     assert(wallet != NULL);
-    assert(! UInt256IsZero(txHash));
+    // a coinbase input's previous transaction hash is all zeros, and callers walking a wallet coinbase's inputs pass it
+    if (UInt256IsZero(txHash)) return NULL;
     pthread_mutex_lock(&wallet->lock);
     tx = BRSetGet(wallet->allTx, &txHash);
     pthread_mutex_unlock(&wallet->lock);

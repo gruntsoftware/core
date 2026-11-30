@@ -284,6 +284,8 @@ struct BRPeerManagerStruct {
     int (*networkIsReachable)(void *info);
     void (*threadCleanup)(void *info);
     void (*integrityWarning)(void *info, const char *warning); // optional, see BRPeerManagerSetIntegrityWarningCallback()
+    void (*reorgDetected)(void *info, const BWReorgEvent *event); // optional, see BWPeerManagerSetReorgCallback()
+    BWReorgEvent *pendingReorg; // recorded with the lock held, reported once it's released, see _BWPeerManagerReorg()
     pthread_mutex_t lock;
 
     // --- Privacy shield (dual-peer cross-validation) ---
@@ -302,6 +304,47 @@ struct BRPeerManagerStruct {
 static int _BWPeerManagerCompactFilterActive(const BRPeerManager *manager)
 {
     return (manager->downloadPeer && BWPeerCompactFilterMode(manager->downloadPeer));
+}
+
+static void _BWReorgEventFree(BWReorgEvent *event)
+{
+    if (event) free((void *)event->unconfirmedTxHashes);
+    free(event);
+}
+
+// the chain reorganizes at forkHeight onto the branch ending at newTip: records the event for the reorg callback, and
+// marks wallet transactions above forkHeight unconfirmed. called with the lock held, before lastBlock moves. the event
+// is reported once the lock is released, see _peerRelayedBlock()
+static void _BWPeerManagerReorg(BRPeerManager *manager, uint32_t forkHeight, const BRMerkleBlock *newTip)
+{
+    BWReorgEvent *event = calloc(1, sizeof(*event));
+    size_t n = BRWalletTransactions(manager->wallet, NULL, 0), count = 0;
+    BRTransaction **txs = malloc((n ? n : 1)*sizeof(*txs));
+    UInt256 *hashes = malloc((n ? n : 1)*sizeof(*hashes));
+
+    assert(event != NULL && txs != NULL && hashes != NULL);
+    n = BRWalletTransactions(manager->wallet, txs, n);
+
+    for (size_t i = 0; i < n; i++) {
+        if (txs[i]->blockHeight != TX_UNCONFIRMED && txs[i]->blockHeight > forkHeight) hashes[count++] = txs[i]->txHash;
+    }
+
+    free(txs);
+    event->forkHeight = forkHeight;
+    event->oldTipHeight = manager->lastBlock->height;
+    event->oldTipHash = manager->lastBlock->blockHash;
+    event->newTipHeight = newTip->height;
+    event->newTipHash = newTip->blockHash;
+    event->depth = manager->lastBlock->height - forkHeight;
+    event->syncMode = (_BWPeerManagerCompactFilterActive(manager)) ? BWSyncModeCompactFilters : BWSyncModeBloom;
+    event->isSyncing = (manager->lastBlock->height < manager->estimatedHeight);
+    event->unconfirmedTxHashes = hashes;
+    event->unconfirmedTxCount = count;
+    _BWReorgEventFree(manager->pendingReorg); // only one reorg happens per relayed block, this is never set here
+    manager->pendingReorg = event;
+    manager_log("chain reorganized at height %"PRIu32", %"PRIu32" block(s) deep, %zu wallet transaction(s) unconfirmed",
+                forkHeight, event->depth, count);
+    BRWalletSetTxUnconfirmedAfter(manager->wallet, forkHeight);
 }
 
 // true if a new peer with the given known services should connect as a compact filter peer, see
@@ -1345,6 +1388,7 @@ static void _BRPeerManagerStopPrivacyShield(BRPeerManager *manager)
 
 #define BW_CF_RECENT_PEERS_MIN 2 // filter headers past the last checkpoint need this many peers to agree
 #define BW_CF_RECENT_PEERS_MAX 3
+#define BW_CF_HEADER_MARGIN    2016 // verified filter headers kept below lastBlock, also the deepest reorg followed
 #define BW_CF_HEADER_WINDOW    50000 // most headers waiting in cfHeaders, a 60-75 MB sync peak with their filter headers
 
 static uint32_t _BWCfIntervalStart(uint32_t k);
@@ -2163,8 +2207,8 @@ static int _BWCfAddHeader(BRPeerManager *manager, BRPeer *peer, BRMerkleBlock *b
         return 1;
     }
 
-    // a header already held, or a competing branch: off an earlier pending header or lastBlock, or extending the
-    // branch already seen. pending headers are searched from the tip, where forks and repeats are
+    // a header already held, or a competing branch: off an earlier pending header, lastBlock or a checked block below
+    // it, or extending the branch already seen. pending headers are searched from the tip, where forks and repeats are
     BRMerkleBlock *base = NULL, *next = NULL;
 
     if (f > 0 && UInt256Eq(block->prevBlock, manager->cfFork[f - 1]->blockHash)) base = manager->cfFork[f - 1];
@@ -2174,6 +2218,18 @@ static int _BWCfAddHeader(BRPeerManager *manager, BRPeer *peer, BRMerkleBlock *b
     else for (size_t i = n; i > 0 && ! base; i--) {
         if (! UInt256Eq(block->prevBlock, manager->cfHeaders[i - 1]->blockHash)) continue;
         base = manager->cfHeaders[i - 1], next = (i < n) ? manager->cfHeaders[i] : NULL;
+    }
+
+    if (! base && ! BRSetContains(manager->blocks, block)) { // a fork off a checked main chain block
+        BRMerkleBlock *b = BRSetGet(manager->blocks, &block->prevBlock);
+        uint32_t lastCheckpoint = manager->params->checkpoints[manager->params->checkpointsCount - 1].height;
+
+        // as deep as filter headers are kept, and above the last block checkpoint, as in bloom mode
+        if (b && b->height != BLOCK_UNKNOWN_HEIGHT && b->height < manager->lastBlock->height &&
+            b->height + BW_CF_HEADER_MARGIN >= manager->lastBlock->height && b->height > lastCheckpoint &&
+            _BWCfBlockAtHeight(manager, b->height) == b) {
+            base = b, next = _BWCfBlockAtHeight(manager, b->height + 1);
+        }
     }
 
     if (! base) { BRMerkleBlockFree(block); return 0; } // doesn't connect, the peer sends it again after getheaders
@@ -2198,6 +2254,14 @@ static int _BWCfAddHeader(BRPeerManager *manager, BRPeer *peer, BRMerkleBlock *b
 
     peer_log(peer, "compact filters: header chain reorganized at height %"PRIu32", new height %"PRIu32, forkHeight,
              manager->cfFork[f - 1]->height);
+
+    if (forkHeight < manager->lastBlock->height) { // checked blocks are on the old branch: the wallet's chain reorgs
+        BRMerkleBlock *join = _BWCfBlockAtHeight(manager, forkHeight);
+
+        _BWPeerManagerReorg(manager, forkHeight, manager->cfFork[f - 1]); // marks tx above the fork unconfirmed
+        manager->lastBlock = join; // the old branch's blocks stay in blocks, off the main chain, as bloom mode leaves them
+        if (manager->downloadPeer) BRPeerSetCurrentBlockHeight(manager->downloadPeer, join->height);
+    }
 
     while (array_count(manager->cfHeaders) > 0 &&
            manager->cfHeaders[array_count(manager->cfHeaders) - 1]->height > forkHeight) {
@@ -2226,7 +2290,6 @@ static int _BWCfAddHeader(BRPeerManager *manager, BRPeer *peer, BRMerkleBlock *b
 
 #define BW_CF_FILTER_WINDOW   3000 // filters downloaded ahead of the scan height
 #define BW_CF_FILTER_REQUESTS 3    // getcfilters in flight, each from a different peer
-#define BW_CF_HEADER_MARGIN   2016 // verified filter headers kept below lastBlock
 
 static void _BWCfFiltersClear(BRPeerManager *manager)
 {
@@ -3118,6 +3181,23 @@ static void _peerRelayedPeers(void *info, const BRPeer peers[], size_t peersCoun
         manager->savePeers) manager->savePeers(manager->info, 1, save, peersCount);
 }
 
+// a compact filter peer announced a block. headers are requested with the chain's block locators, which a node finds
+// after a reorg too. during a header download only the download peer asks, other peers' headers would repeat its
+static void _peerBlockAnnounced(void *info)
+{
+    BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
+    BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
+
+    pthread_mutex_lock(&manager->lock);
+
+    if (_BWPeerManagerCompactFilterActive(manager) && BWPeerCompactFilterMode(peer) &&
+        (peer == manager->downloadPeer || array_count(manager->cfHeaders) == 0)) {
+        _BWCfSendGetheaders(manager, peer);
+    }
+
+    pthread_mutex_unlock(&manager->lock);
+}
+
 static void _peerRelayedTx(void *info, BRTransaction *tx)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
@@ -3577,7 +3657,7 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
 
             peer_log(peer, "reorganizing chain from height %"PRIu32", new height is %"PRIu32, b->height, block->height);
 
-            BRWalletSetTxUnconfirmedAfter(manager->wallet, b->height); // mark tx after the join point as unconfirmed
+            _BWPeerManagerReorg(manager, b->height, block); // marks tx after the join point as unconfirmed
 
             b = block;
 
@@ -3617,9 +3697,20 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
         next = BRSetRemove(manager->orphans, &orphan);
     }
 
+    BWReorgEvent *reorg = manager->pendingReorg;
+    BRMerkleBlock *saveFrom = block;
+    int reorged = (reorg != NULL);
+
+    manager->pendingReorg = NULL;
+
+    if (reorg && ! block) { // a compact filter reorg moved lastBlock back to the fork, the saved chain is replaced
+        saveFrom = manager->lastBlock;
+        saveCount = (saveFrom->height % BLOCK_DIFFICULTY_INTERVAL) + BLOCK_DIFFICULTY_INTERVAL + 1;
+    }
+
     BRMerkleBlock *saveBlocks[saveCount];
 
-    for (i = 0, b = block; b && i < saveCount; i++) {
+    for (i = 0, b = saveFrom; b && i < saveCount; i++) {
         assert(b->height != BLOCK_UNKNOWN_HEIGHT); // verify all blocks to be saved are in the chain
         saveBlocks[i] = b;
         b = BRSetGet(manager->blocks, &b->prevBlock);
@@ -3632,7 +3723,12 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
     pthread_mutex_unlock(&manager->lock);
     if (i > 0 && manager->saveBlocks) manager->saveBlocks(manager->info, (i > 1 ? 1 : 0), saveBlocks, i);
 
-    if (block && block->height != BLOCK_UNKNOWN_HEIGHT && block->height >= BRPeerLastBlock(peer) &&
+    if (reorg) { // before txStatusUpdate, so the app sees the reorg before the transactions it changed
+        if (manager->reorgDetected) manager->reorgDetected(manager->info, reorg);
+        _BWReorgEventFree(reorg);
+    }
+
+    if (((block && block->height != BLOCK_UNKNOWN_HEIGHT && block->height >= BRPeerLastBlock(peer)) || reorged) &&
         manager->txStatusUpdate) {
         manager->txStatusUpdate(manager->info); // notify that transaction confirmations may have changed
     }
@@ -3936,6 +4032,14 @@ void BRPeerManagerSetIntegrityWarningCallback(BRPeerManager *manager, void (*int
     manager->integrityWarning = integrityWarning;
 }
 
+void BWPeerManagerSetReorgCallback(BRPeerManager *manager, void (*reorgDetected)(void *info, const BWReorgEvent *event))
+{
+    assert(manager != NULL);
+    pthread_mutex_lock(&manager->lock);
+    manager->reorgDetected = reorgDetected;
+    pthread_mutex_unlock(&manager->lock);
+}
+
 // calls manager->integrityWarning (if set) with a short, static, human-readable message. Never call this
 // while manager->lock is held, to stay consistent with how every other callback in this file is invoked.
 static void _BRPeerManagerNotifyIntegrityWarning(BRPeerManager *manager, const char *warning)
@@ -4230,6 +4334,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                 if (BWPeerCompactFilterMode(info->peer)) {
                     BWPeerSetCompactFilterCallbacks(info->peer, _peerRelayedCfcheckpt, _peerRelayedCfheaders,
                                                     _peerRelayedCfilter, _peerRelayedFullBlock);
+                    BWPeerSetBlockAnnouncedCallback(info->peer, _peerBlockAnnounced);
                 }
                 BRPeerConnect(info->peer);
 
@@ -4603,9 +4708,10 @@ void BRPeerManagerFree(BRPeerManager *manager)
     BRSetApply(manager->orphans, NULL, _setApplyFreeBlock);
     BRSetFree(manager->orphans);
     BRSetFree(manager->checkpoints);
-    for (size_t i = array_count(manager->txRelays); i > 0; i--) free(manager->txRelays[i - 1].peers);
+    _BWReorgEventFree(manager->pendingReorg);
+    for (size_t i = array_count(manager->txRelays); i > 0; i--) array_free(manager->txRelays[i - 1].peers);
     array_free(manager->txRelays);
-    for (size_t i = array_count(manager->txRequests); i > 0; i--) free(manager->txRequests[i - 1].peers);
+    for (size_t i = array_count(manager->txRequests); i > 0; i--) array_free(manager->txRequests[i - 1].peers);
     array_free(manager->txRequests);
     array_free(manager->publishedTx);
     array_free(manager->publishedTxHashes);
