@@ -2,6 +2,135 @@
 
 All notable changes to `gruntsoftware/core` are documented in this file, newest first.
 
+## v11.0.0
+
+**Branch:** `release/v11.0.0` &middot; **Merged from:** `main` (PRs [#30](https://github.com/gruntsoftware/core/pull/30), [#31](https://github.com/gruntsoftware/core/pull/31), [#33](https://github.com/gruntsoftware/core/pull/33), [#34](https://github.com/gruntsoftware/core/pull/34), [#35](https://github.com/gruntsoftware/core/pull/35), [#36](https://github.com/gruntsoftware/core/pull/36), [#37](https://github.com/gruntsoftware/core/pull/37), [#38](https://github.com/gruntsoftware/core/pull/38), [#39](https://github.com/gruntsoftware/core/pull/39), [#40](https://github.com/gruntsoftware/core/pull/40))
+
+Adds compact block filter sync (BIP157/158) as an option next to bloom filters, with a chain reorganization
+callback for both modes. Also fixes a stack buffer overflow any peer could trigger with one block header. Bloom
+stays the default, so apps that don't call the new API keep today's sync behaviour.
+
+This is a major release because the C interface changed in ways that need apps to rebuild and update their native
+builds. See **Breaking changes**.
+
+On 2026-11-28, about 60% of reachable Litecoin nodes served compact filters, and about 5% served bloom filters. In a
+live mainnet run on a 2019 wallet, compact filter mode found the same transactions, heights and balance as bloom
+mode in 710 s, where bloom mode took 13,004 s. Its peak memory was 71 MB, against 11 MB for bloom mode.
+
+### Added
+
+- **Sync modes** ([#35](https://github.com/gruntsoftware/core/pull/35), [#40](https://github.com/gruntsoftware/core/pull/40)).
+  `BWSyncMode` has three values:
+  - `BWSyncModeBloom`, the default;
+  - `BWSyncModeCompactFilters`;
+  - `BWSyncModeBoth`, which uses compact filters when a filter-serving download peer is connected, and bloom
+    otherwise.
+
+  `BWPeerManagerSetSyncMode()` is thread-safe and can be called while connected. Peers the new mode doesn't use are
+  replaced, and the active mode changes at the next download peer selection. There are also
+  `BWPeerManagerSyncMode()`, `BWPeerManagerActiveSyncMode()`, `BWPeerManagerCompactFilterPeerCount()` and
+  `BWPeerManagerBloomPeerCount()`, so apps can choose a mode by network type, sync progress or peer availability.
+- **`BWPeerManagerSetCompactFilterApiPeers()`** ([#35](https://github.com/gruntsoftware/core/pull/35)). The app
+  fetches `https://api.grunt.ltd/v1/litecoin/compact-filter-nodes` and passes the nodes in. Peers must advertise
+  `SERVICES_NODE_NETWORK` and `BW_SERVICES_NODE_COMPACT_FILTERS` (bit 6). Otherwise it follows the same rules as
+  `BRPeerManagerSetApiPeers()`. In `BWSyncModeBoth`, these peers are tried before the bloom API peers.
+- **Compact filter sync** ([#36](https://github.com/gruntsoftware/core/pull/36),
+  [#38](https://github.com/gruntsoftware/core/pull/38)). The design follows ltcsuite/neutrino.
+  - Filter headers are checked against 53 hardcoded mainnet filter-header checkpoints (31 on testnet), against
+    `getcfcheckpt` from every connected filter peer, and against 2–3 peers past the last checkpoint.
+  - When peers disagree, the manager finds the first differing height, checks each peer's filter against its own
+    claim and then against the block, and takes a strict majority.
+  - A peer serving bad data is banned for the session.
+  - Filters are matched against the wallet's scripts on the device, one height at a time. A matched block is
+    downloaded, checked against its filter, and enters the chain as a merkle block, so the wallet, `saveBlocks` and
+    reorg code is shared with bloom mode.
+  - Sync works in windows of 50,000 headers to bound memory. A filter download peer that disconnects is replaced by
+    the best connected filter peer.
+  - Unconfirmed transactions arrive through `inv` relay and are matched locally, and new blocks at the tip go
+    through the same filter path.
+- **`BWPeerManagerSetReorgCallback()`** ([#39](https://github.com/gruntsoftware/core/pull/39)). Optional. It's
+  called once for each chain reorganization the manager switches to, in either sync mode, with a `BWReorgEvent`
+  that carries:
+  - the fork height;
+  - the old and new tips;
+  - the depth and the sync mode;
+  - whether a sync was in progress;
+  - the wallet transactions that went back to unconfirmed.
+
+  It's called without the manager lock held, after `saveBlocks` and before `txStatusUpdate`. Ignored forks don't
+  trigger it.
+- **New primitives:**
+  - `BWCompactBlockFilter.c/.h`, BIP158 basic filters, built and matched ([#30](https://github.com/gruntsoftware/core/pull/30));
+  - `BWSipHash24()` ([#30](https://github.com/gruntsoftware/core/pull/30));
+  - `BWWalletAllScriptPubKeys()` ([#31](https://github.com/gruntsoftware/core/pull/31));
+  - the BIP157 peer messages and `BWFullBlock.c/.h` full block parsing ([#33](https://github.com/gruntsoftware/core/pull/33));
+  - `BWMerkleBlockFromTxHashes()` ([#34](https://github.com/gruntsoftware/core/pull/34));
+  - `BWCompactFilterSync.c/.h`, the filter-header rules ([#36](https://github.com/gruntsoftware/core/pull/36));
+  - `BWMerkleBlockIsValidPow()`, `BWPeerSetPowLimit()` and `BWPeerSetHeaderSyncPaused()` ([#38](https://github.com/gruntsoftware/core/pull/38)).
+
+### Fixed
+
+- **Stack buffer overflow from a block header** ([#37](https://github.com/gruntsoftware/core/pull/37)).
+  `BRMerkleBlockIsValid()` decoded the header's difficulty target even when its size byte was out of range. A peer
+  could write 4 bytes up to 224 bytes past a 32-byte stack buffer with a single `headers`, `merkleblock` or block
+  message. This affects bloom mode, which is in production. The target is now decoded only once its size is checked.
+- **Crash loading the bloom filter for a wallet with a coinbase input**
+  ([#39](https://github.com/gruntsoftware/core/pull/39)). `BRWalletTransactionForHash()` asserted on the all-zero
+  hash of a coinbase input. It now returns NULL.
+- **Wrong free in `BRPeerManagerFree()`** ([#39](https://github.com/gruntsoftware/core/pull/39)). The peer arrays of
+  pending tx relays and requests were freed with `free()` where `array_free()` is needed. Found by ASan.
+
+### Breaking changes
+
+- **`BRChainParams` gains fields at the end** ([#36](https://github.com/gruntsoftware/core/pull/36),
+  [#38](https://github.com/gruntsoftware/core/pull/38)): `filterCheckpoints`, `filterCheckpointsCount`,
+  `backupPeers` (NULL-terminated) and `powLimit`. The hardcoded mainnet backup peers moved there from
+  `BRPeerManager.c`. Testnet has none. The struct's size and layout changed, so anything compiled against the
+  v10 header must be rebuilt.
+- **New source files.** `BRPeer.c` and `BRPeerManager.c` now depend on `BWCompactBlockFilter.c`, `BWFullBlock.c`
+  and `BWCompactFilterSync.c`. Add them to the Android and iOS native builds. Their headers are in
+  `module.modulemap`.
+- **Code that builds its own `BRChainParams`** with positional initializers still compiles. The new fields are left
+  NULL or 0, which means no filter checkpoints, no backup peers and the default proof-of-work limit.
+
+### Behaviour changes for apps
+
+- **None by default.** Bloom mode syncs as before. The reorg callback is optional.
+- **Compact filter mode costs:**
+  - **data:** every block filter since a week before the wallet's earliest key time (about 0.5–4 KB per recent
+    block), plus each matched block;
+  - **memory:** a peak of 60–75 MB in live runs;
+  - **speed:** set by the filter peers. Slow peers stretched a live sync to 2,000–2,800 s.
+- **Compact filter mode privacy.** Peers see which blocks are fetched, but not the wallet's addresses. Neither mode
+  sees MWEB outputs.
+
+### Testing
+
+- `make test`, `make testnet` and the CircleCI ASan build pass. New suites:
+  - `BWCompactBlockFilterTests`, using the BIP158 vectors;
+  - `BWWalletScriptPubKeysTests`;
+  - `BWFullBlockTests` and `BWPeerCompactFilterTests`, using real mainnet block 3221073;
+  - `BWMerkleBlockFromTxHashesTests`, with 135 cases;
+  - `BWCompactFilterSyncTests`;
+  - `BWPeerManagerSyncModeTests`.
+- `BWPeerManagerCompactFilterNodeTests` runs 3 fake Litecoin nodes on localhost. It covers:
+  - a node that never answers recent filter headers, as an ordinary peer and as the download peer;
+  - block announcements during a header download;
+  - a publish timeout;
+  - reorgs in both sync modes, including a fork that isn't taller and a fork below a block checkpoint.
+- Live mainnet runs with a throwaway harness, not in the repo:
+  - compact filter mode matched the bloom baseline: 38 transactions, with identical heights and balance;
+  - a 0-conf payment arrived through `inv` relay and confirmed in the next block;
+  - lying-peer proxies (a changed filter hash, a changed checkpoint, a consistent fake filter) were each caught and
+    banned.
+
+### Known limitations
+
+- Fork choice is by height, and `BRMainNetVerifyDifficulty()` doesn't check difficulty, in both modes. Comparing
+  cumulative work and restoring the retarget check are planned as a separate fix.
+
+**Full Changelog**: https://github.com/gruntsoftware/core/compare/v10.5.0...v11.0.0
+
 ## v10.5.0
 
 **Branch:** `release/v10.5.0` &middot; **Merged from:** `main` (PRs [#27](https://github.com/gruntsoftware/core/pull/27), [#28](https://github.com/gruntsoftware/core/pull/28), [#29](https://github.com/gruntsoftware/core/pull/29))
