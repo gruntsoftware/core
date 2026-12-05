@@ -2887,6 +2887,38 @@ static void _testRelayedCfilter(void *info, UInt256 blockHash, const uint8_t *fi
     memcpy(_testCf.filter, filter, _testCf.filterLen);
 }
 
+size_t BWPeerParseHeadersTest(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[]);
+
+static size_t _testHeadersRelayed;
+static int _testHeadersInOrder;
+static uint32_t _testHeadersLastNonce;
+
+static void _testRelayedHeader(void *info, BRMerkleBlock *block)
+{
+    if (_testHeadersRelayed > 0 && block->nonce != _testHeadersLastNonce + 1) _testHeadersInOrder = 0;
+    _testHeadersLastNonce = block->nonce;
+    _testHeadersRelayed++;
+    BRMerkleBlockFree(block);
+}
+
+// a headers message of count headers, the test block's header with nonces first, first + 1, ... so every scrypt hash
+// differs. returns its length, *msg must be freed
+static size_t _testHeadersMessage(const uint8_t *header, size_t count, uint32_t first, uint8_t **msg)
+{
+    size_t off = 0;
+
+    *msg = malloc(9 + 81*count);
+    off = BRVarIntSet(*msg, 9, count);
+
+    for (size_t i = 0; i < count; i++, off += 81) {
+        memcpy(&(*msg)[off], header, 80);
+        UInt32SetLE(&(*msg)[off + 76], first + (uint32_t)i);
+        (*msg)[off + 80] = 0;
+    }
+
+    return off;
+}
+
 static void _testRelayedFullBlock(void *info, BWFullBlock *block)
 {
     _testCf.blocks++;
@@ -2972,6 +3004,55 @@ int BWPeerCompactFilterTests()
     BRPeerAcceptMessageTest(p, cfilter, cfilterLen, BW_MSG_CFILTER);
     if (_testCf.cfilters != 1 || _testCf.cfheaders != 1 || _testCf.cfcheckpts != 1 || _testCf.blocks != 1)
         r = 0, fprintf(stderr, "***FAILED*** %s: malformed message accepted\n", __func__);
+
+    // a headers batch parsed on several threads must match parsing it one header at a time
+    uint8_t *headers;
+    size_t headersLen = _testHeadersMessage(block, 2000, 1, &headers), off = 0, count, threads, k;
+    BRMerkleBlock *parallel[2000], *serial;
+
+    count = (size_t)BRVarInt(headers, headersLen, &off);
+    threads = BWPeerParseHeadersTest(&headers[off], count, parallel);
+
+    for (size_t i = 0; i < count; i++) {
+        serial = BRMerkleBlockParse(&headers[off + 81*i], 81);
+
+        if (r && (! parallel[i] || ! UInt256Eq(parallel[i]->blockHash, serial->blockHash) ||
+                  ! UInt256Eq(parallel[i]->powHash, serial->powHash) || parallel[i]->nonce != serial->nonce))
+            r = 0, fprintf(stderr, "***FAILED*** %s: header %zu parsed on %zu threads differs\n", __func__, i, threads);
+
+        BRMerkleBlockFree(serial);
+        if (parallel[i]) BRMerkleBlockFree(parallel[i]);
+    }
+
+    if (r && sysconf(_SC_NPROCESSORS_ONLN) > 1 && threads < 2)
+        r = 0, fprintf(stderr, "***FAILED*** %s: 2000 headers parsed on %zu thread(s)\n", __func__, threads);
+    if (r && BWPeerParseHeadersTest(&headers[off], 100, parallel) != 1) // too few to be worth more threads
+        r = 0, fprintf(stderr, "***FAILED*** %s: 100 headers parsed on more than one thread\n", __func__);
+    for (size_t i = 0; i < 100; i++) BRMerkleBlockFree(parallel[i]);
+    free(headers);
+
+    // a batch with a header that fails proof of work: the headers before it are passed on in order, none after it.
+    // at the regtest limit about half of the nonces pass
+    headersLen = _testHeadersMessage(block, 300, 1, &headers);
+    off = 0;
+    count = (size_t)BRVarInt(headers, headersLen, &off);
+
+    for (k = 0; k < count; k++) {
+        serial = BRMerkleBlockParse(&headers[off + 81*k], 81);
+        int valid = BWMerkleBlockIsValidPow(serial, (uint32_t)time(NULL), 0x207fffff);
+
+        BRMerkleBlockFree(serial);
+        if (! valid) break; // k is the first invalid header
+    }
+
+    BRPeerSetCallbacks(p, NULL, NULL, NULL, NULL, NULL, NULL, NULL, _testRelayedHeader, NULL, NULL, NULL, NULL, NULL);
+    BWPeerSetPowLimit(p, 0x207fffff);
+    _testHeadersRelayed = 0, _testHeadersInOrder = 1;
+    BRPeerAcceptMessageTest(p, headers, headersLen, MSG_HEADERS);
+    if (k == count || _testHeadersRelayed != k || ! _testHeadersInOrder)
+        r = 0, fprintf(stderr, "***FAILED*** %s: %zu of %zu headers passed on before the invalid header %zu%s\n",
+                       __func__, _testHeadersRelayed, count, k, (_testHeadersInOrder) ? "" : ", out of order");
+    free(headers);
 
     if (_testCf.block) BWFullBlockFree(_testCf.block);
     free(cfilter), free(cfheaders), free(cfcheckpt), free(block);
