@@ -476,6 +476,98 @@ static int _BRPeerAcceptTxMessage(BRPeer *peer, const uint8_t *msg, size_t msgLe
     return r;
 }
 
+// ---- parsing a headers batch on every core ----
+//
+// BRMerkleBlockParse() computes each header's scrypt proof of work hash, nearly all the time a header sync takes. the
+// hashes don't depend on each other, so a batch is split into one contiguous range per core and parsed on that many
+// threads. the headers are still checked and passed on one at a time, in order, after all of them are parsed
+
+#define BW_HEADER_THREADS_MAX 8   // more threads than this stop paying for themselves, even on larger phones
+#define BW_HEADER_THREADS_MIN 64  // headers per thread at least, smaller batches parse on the calling thread
+
+typedef struct {
+    const uint8_t *headers; // 81 bytes apart: an 80-byte header and a 0 tx count
+    BRMerkleBlock **blocks;
+    size_t start, end;
+} BWHeaderRange;
+
+static void *_BWHeaderRangeParse(void *arg)
+{
+    BWHeaderRange *range = arg;
+
+    for (size_t i = range->start; i < range->end; i++) range->blocks[i] = BRMerkleBlockParse(&range->headers[81*i], 81);
+    return NULL;
+}
+
+// parses count headers into blocks, on up to one thread per online core. returns the number of threads used
+static size_t _BWPeerParseHeaders(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[])
+{
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t n = (cores > 1) ? (size_t)cores : 1, started = 0;
+
+    if (n > BW_HEADER_THREADS_MAX) n = BW_HEADER_THREADS_MAX;
+    if (n > count/BW_HEADER_THREADS_MIN) n = count/BW_HEADER_THREADS_MIN;
+    if (n < 1) n = 1;
+
+    BWHeaderRange ranges[BW_HEADER_THREADS_MAX];
+    pthread_t threads[BW_HEADER_THREADS_MAX];
+    pthread_attr_t attr;
+
+    for (size_t t = 0; t < n; t++) {
+        ranges[t] = (BWHeaderRange) { headers, blocks, count*t/n, count*(t + 1)/n };
+    }
+
+    // ranges 1 to n - 1 on new threads, range 0 on this one. a range whose thread can't start is parsed here too
+    if (n > 1 && pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+        pthread_attr_setstacksize(&attr, 256*1024); // scrypt's 128k scratch is on the heap
+
+        for (size_t t = 1; t < n; t++) {
+            if (pthread_create(&threads[t], &attr, _BWHeaderRangeParse, &ranges[t]) == 0) started |= (size_t)1 << t;
+        }
+
+        pthread_attr_destroy(&attr);
+    }
+
+    _BWHeaderRangeParse(&ranges[0]);
+
+    for (size_t t = 1; t < n; t++) {
+        if (started & ((size_t)1 << t)) pthread_join(threads[t], NULL);
+        else _BWHeaderRangeParse(&ranges[t]);
+    }
+
+    size_t used = 1;
+
+    for (size_t t = 1; t < n; t++) if (started & ((size_t)1 << t)) used++;
+    return used;
+}
+
+// compact filter mode: asks for the batch after a full one, starting from its last header. while the manager has paused
+// the header download, the request waits until it resumes, see BWPeerSetHeaderSyncPaused()
+static void _BWPeerRequestNextHeaders(BRPeer *peer, const uint8_t *headers, size_t count)
+{
+    BRPeerContext *ctx = (BRPeerContext *)peer;
+    UInt256 locators[2];
+
+    BRSHA256_2(&locators[0], &headers[81*(count - 1)], 80);
+    BRSHA256_2(&locators[1], &headers[0], 80);
+    pthread_mutex_lock(&ctx->cfHeaderLock);
+
+    if (ctx->cfHeadersPaused) {
+        ctx->cfHeadersSkipped = ctx->cfHeadersRequested = 1;
+        memcpy(ctx->cfSkippedLocators, locators, sizeof(locators));
+    }
+    else BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
+
+    pthread_mutex_unlock(&ctx->cfHeaderLock);
+}
+
+// for test.c: parses headers as _BRPeerAcceptHeadersMessage() does, returns the threads used
+size_t BWPeerParseHeadersTest(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[])
+{
+    return _BWPeerParseHeaders(headers, count, blocks);
+}
+
 static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
 {
     BRPeerContext *ctx = (BRPeerContext *)peer;
@@ -489,11 +581,21 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
     }
     else if (ctx->cfMode) { // pass every header on, and request the next batch after a full one
         time_t now = time(NULL);
+        uint32_t timestamp = (count > 0) ? UInt32GetLE(&msg[off + 81*(count - 1) + 68]) : 0;
+        // the whole batch is over a week before earliestKeyTime, so it joins the chain directly and never fills the
+        // manager's header window: the next batch can be requested now, and arrives while this one is hashed
+        int early = (count >= BW_MAX_CFHEADERS_REQUEST && timestamp > 0 &&
+                     timestamp + 7*24*60*60 + BLOCK_MAX_TIME_DRIFT < ctx->earliestKeyTime);
+        BRMerkleBlock **blocks = (count > 0) ? malloc(count*sizeof(*blocks)) : NULL;
+        size_t i = 0;
 
         peer_log(peer, "got %zu header(s)", count);
+        assert(blocks != NULL || count == 0);
+        if (early) _BWPeerRequestNextHeaders(peer, &msg[off], count);
+        if (count > 0) _BWPeerParseHeaders(&msg[off], count, blocks);
 
-        for (size_t i = 0; r && i < count; i++) {
-            BRMerkleBlock *block = BRMerkleBlockParse(&msg[off + 81*i], 81);
+        for (i = 0; r && i < count; i++) {
+            BRMerkleBlock *block = blocks[i];
 
             if (! BWMerkleBlockIsValidPow(block, (uint32_t)now, ctx->powLimit)) {
                 peer_log(peer, "invalid block header: %s", u256hex(block->blockHash));
@@ -507,23 +609,10 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
             }
         }
 
+        while (i < count) BRMerkleBlockFree(blocks[i++]); // the rest of a batch with an invalid header
+        free(blocks);
         if (r && count < BW_MAX_CFHEADERS_REQUEST) ctx->cfHeadersRequested = 0; // caught up with this peer's chain
-
-        if (r && count >= BW_MAX_CFHEADERS_REQUEST) {
-            UInt256 locators[2];
-
-            BRSHA256_2(&locators[0], &msg[off + 81*(count - 1)], 80);
-            BRSHA256_2(&locators[1], &msg[off], 80);
-            pthread_mutex_lock(&ctx->cfHeaderLock);
-
-            if (ctx->cfHeadersPaused) { // requested once resumed, see BWPeerSetHeaderSyncPaused()
-                ctx->cfHeadersSkipped = ctx->cfHeadersRequested = 1;
-                memcpy(ctx->cfSkippedLocators, locators, sizeof(locators));
-            }
-            else BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
-
-            pthread_mutex_unlock(&ctx->cfHeaderLock);
-        }
+        if (r && count >= BW_MAX_CFHEADERS_REQUEST && ! early) _BWPeerRequestNextHeaders(peer, &msg[off], count);
     }
     else {
         peer_log(peer, "got %zu header(s)", count);
@@ -553,9 +642,15 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
             }
             else BRPeerSendGetheaders(peer, locators, 2, UINT256_ZERO);
 
-            for (size_t i = 0; r && i < count; i++) {
-                BRMerkleBlock *block = BRMerkleBlockParse(&msg[off + 81*i], 81);
-                
+            BRMerkleBlock **blocks = (count > 0) ? malloc(count*sizeof(*blocks)) : NULL;
+            size_t i = 0;
+
+            assert(blocks != NULL || count == 0);
+            if (count > 0) _BWPeerParseHeaders(&msg[off], count, blocks); // the request above arrives meanwhile
+
+            for (i = 0; r && i < count; i++) {
+                BRMerkleBlock *block = blocks[i];
+
                 if (! BWMerkleBlockIsValidPow(block, (uint32_t)now, ctx->powLimit)) {
                     peer_log(peer, "invalid block header: %s", u256hex(block->blockHash));
                     BRMerkleBlockFree(block);
@@ -566,6 +661,9 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
                 }
                 else BRMerkleBlockFree(block);
             }
+
+            while (i < count) BRMerkleBlockFree(blocks[i++]); // the rest of a batch with an invalid header
+            free(blocks);
         }
         else {
             peer_log(peer, "non-standard headers message, %zu is fewer header(s) than expected", count);
