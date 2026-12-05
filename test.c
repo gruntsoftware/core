@@ -2888,8 +2888,6 @@ static void _testRelayedCfilter(void *info, UInt256 blockHash, const uint8_t *fi
 }
 
 size_t BWPeerParseHeadersTest(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[]);
-size_t BWPeerReadAheadTest(BRPeer *peer, int socket, const uint8_t *headers, size_t count, BRMerkleBlock *blocks[],
-                           uint8_t *buf, size_t len, size_t *held);
 
 static size_t _testHeadersRelayed;
 static int _testHeadersInOrder;
@@ -3031,38 +3029,6 @@ int BWPeerCompactFilterTests()
     if (r && BWPeerParseHeadersTest(&headers[off], 100, parallel) != 1) // too few to be worth more threads
         r = 0, fprintf(stderr, "***FAILED*** %s: 100 headers parsed on more than one thread\n", __func__);
     for (size_t i = 0; i < 100; i++) BRMerkleBlockFree(parallel[i]);
-
-    // what the peer sends while a batch is hashed is read during the hashing, and the message reader gets it intact,
-    // in order, followed by the connection closing
-    int sv[2];
-
-    if (sysconf(_SC_NPROCESSORS_ONLN) > 1 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
-        uint8_t sent[0x8000], got[sizeof(sent) + 1];
-        size_t sentLen = 0, gotLen, held = 0;
-        ssize_t w;
-
-        for (size_t i = 0; i < sizeof(sent); i++) sent[i] = (uint8_t)(i*7 + i/251);
-        fcntl(sv[1], F_SETFL, fcntl(sv[1], F_GETFL) | O_NONBLOCK);
-        while (sentLen < sizeof(sent) && (w = write(sv[1], &sent[sentLen], sizeof(sent) - sentLen)) > 0) sentLen += w;
-        close(sv[1]);
-        gotLen = BWPeerReadAheadTest(p, sv[0], &headers[off], count, parallel, got, sizeof(got), &held);
-        if (sentLen == 0 || held != sentLen)
-            r = 0, fprintf(stderr, "***FAILED*** %s: %zu of %zu bytes read while hashing\n", __func__, held, sentLen);
-        if (gotLen != sentLen || memcmp(got, sent, sentLen) != 0)
-            r = 0, fprintf(stderr, "***FAILED*** %s: read %zu bytes after hashing, sent %zu\n", __func__, gotLen,
-                           sentLen);
-
-        for (size_t i = 0; i < count; i++) {
-            serial = BRMerkleBlockParse(&headers[off + 81*i], 81);
-            if (r && (! parallel[i] || ! UInt256Eq(parallel[i]->powHash, serial->powHash)))
-                r = 0, fprintf(stderr, "***FAILED*** %s: header %zu parsed while reading differs\n", __func__, i);
-            BRMerkleBlockFree(serial);
-            if (parallel[i]) BRMerkleBlockFree(parallel[i]);
-        }
-
-        close(sv[0]);
-    }
-
     free(headers);
 
     // a batch with a header that fails proof of work: the headers before it are passed on in order, none after it.
@@ -4323,6 +4289,9 @@ int BWPeerManagerCompactFilterNodeTests()
     return r;
 }
 
+size_t BWPeerManagerIdlePeersToKeep(size_t count, const int isCf[], const double pingTime[], size_t downloadIndex,
+                                    int preferCf, size_t keepMax, int keep[]);
+
 int BRPeerManagerTests()
 {
     int r = 1;
@@ -4362,6 +4331,27 @@ int BRPeerManagerTests()
 
     if (BRPeerManagerSetApiPeers(manager, many, 300) != 175) // capped
         r = 0, fprintf(stderr, "***FAILED*** %s: BRPeerManagerSetApiPeers() test 4\n", __func__);
+
+    // peers kept once synced: the download peer, then compact filter peers, then the lowest ping
+    int isCf[8] = { 0, 1, 0, 1, 1, 0, 0, 1 }, keep[8];
+    double ping[8] = { 0.01, 0.30, 0.02, 0.05, 0.20, 0.03, 0.04, 0.10 };
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, 6, 1, 3, keep) != 3 || ! keep[6] || ! keep[3] || ! keep[7] ||
+        keep[0] || keep[1] || keep[2] || keep[4] || keep[5])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() compact filter\n", __func__);
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, 6, 0, 3, keep) != 3 || ! keep[6] || ! keep[0] || ! keep[2] ||
+        keep[1] || keep[3] || keep[4] || keep[5] || keep[7])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() bloom filter\n", __func__);
+
+    isCf[3] = isCf[4] = isCf[7] = 0; // one compact filter peer left: fill up with the fastest others
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, SIZE_MAX, 1, 3, keep) != 3 || ! keep[1] || ! keep[0] ||
+        ! keep[2] || keep[3] || keep[4] || keep[5] || keep[6] || keep[7])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() few compact filter peers\n", __func__);
+
+    if (BWPeerManagerIdlePeersToKeep(2, isCf, ping, 0, 1, 3, keep) != 2 || ! keep[0] || ! keep[1])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() fewer than idle\n", __func__);
 
     BRPeerManagerFree(manager);
     BRWalletFree(wallet);

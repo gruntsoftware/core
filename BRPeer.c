@@ -40,7 +40,6 @@
 #include <errno.h>
 #include <netdb.h>
 #include <sys/socket.h>
-#include <poll.h>
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -142,8 +141,6 @@ typedef struct {
     void *volatile mempoolInfo;
     void (*volatile mempoolCallback)(void *info, int success);
     pthread_t thread;
-    uint8_t *readAhead; // bytes read from the socket while a headers batch was hashed, see _BWPeerParseHeaders()
-    size_t readAheadLen, readAheadOff; // bytes held, and how many of them the message reader has taken
 } BRPeerContext;
 
 void BRPeerSendVersionMessage(BRPeer *peer);
@@ -487,15 +484,11 @@ static int _BRPeerAcceptTxMessage(BRPeer *peer, const uint8_t *msg, size_t msgLe
 
 #define BW_HEADER_THREADS_MAX 8   // more threads than this stop paying for themselves, even on larger phones
 #define BW_HEADER_THREADS_MIN 64  // headers per thread at least, smaller batches parse on the calling thread
-#define BW_READ_AHEAD_MAX 0x80000 // bytes read ahead while hashing at most, about three full headers messages
-#define BW_READ_AHEAD_POLL_MS 10  // how often the hashing threads are checked while no data arrives
 
 typedef struct {
     const uint8_t *headers; // 81 bytes apart: an 80-byte header and a 0 tx count
     BRMerkleBlock **blocks;
     size_t start, end;
-    pthread_mutex_t *lock; // for done
-    size_t *done; // ranges parsed so far
 } BWHeaderRange;
 
 static void *_BWHeaderRangeParse(void *arg)
@@ -503,58 +496,14 @@ static void *_BWHeaderRangeParse(void *arg)
     BWHeaderRange *range = arg;
 
     for (size_t i = range->start; i < range->end; i++) range->blocks[i] = BRMerkleBlockParse(&range->headers[81*i], 81);
-    pthread_mutex_lock(range->lock);
-    (*range->done)++;
-    pthread_mutex_unlock(range->lock);
     return NULL;
 }
 
-// the peer thread's reads: bytes read ahead while hashing come first, in order, then the socket
-static ssize_t _BRPeerRead(BRPeerContext *ctx, int socket, void *buf, size_t len)
-{
-    size_t held = ctx->readAheadLen - ctx->readAheadOff;
-
-    if (held == 0) return read(socket, buf, len);
-    if (len > held) len = held;
-    memcpy(buf, &ctx->readAhead[ctx->readAheadOff], len);
-    ctx->readAheadOff += len;
-    if (ctx->readAheadOff == ctx->readAheadLen) ctx->readAheadOff = ctx->readAheadLen = 0;
-    return (ssize_t)len;
-}
-
-// reads what has arrived on the socket into readAhead without waiting. returns 0 once there's no point reading more:
-// the buffer is full, or the connection closed or failed, which the message reader then finds on its next read
-static int _BWPeerReadAhead(BRPeerContext *ctx, int socket)
-{
-    ssize_t n;
-
-    if (ctx->readAheadOff > 0) { // move what the reader hasn't taken to the front
-        memmove(ctx->readAhead, &ctx->readAhead[ctx->readAheadOff], ctx->readAheadLen - ctx->readAheadOff);
-        ctx->readAheadLen -= ctx->readAheadOff;
-        ctx->readAheadOff = 0;
-    }
-
-    if (! ctx->readAhead) ctx->readAhead = malloc(BW_READ_AHEAD_MAX);
-    if (! ctx->readAhead) return 0;
-
-    while (ctx->readAheadLen < BW_READ_AHEAD_MAX) {
-        n = recv(socket, &ctx->readAhead[ctx->readAheadLen], BW_READ_AHEAD_MAX - ctx->readAheadLen, MSG_DONTWAIT);
-        if (n > 0) ctx->readAheadLen += n;
-        else if (n < 0 && errno == EINTR) continue;
-        else return (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)); // nothing more yet, or closed or failed
-    }
-
-    return 0;
-}
-
-// parses count headers into blocks, on up to one thread per online core. returns the number of threads used.
-// with a peer whose socket is open, every range is parsed on a new thread and this one reads what the peer sends
-// meanwhile, so the next batch, requested before this one is hashed, isn't held up behind a full receive buffer
-static size_t _BWPeerParseHeaders(BRPeerContext *ctx, const uint8_t *headers, size_t count, BRMerkleBlock *blocks[])
+// parses count headers into blocks, on up to one thread per online core. returns the number of threads used
+static size_t _BWPeerParseHeaders(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[])
 {
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    size_t n = (cores > 1) ? (size_t)cores : 1, started = 0, done = 0, used = 0;
-    int socket = (ctx) ? ctx->socket : -1, reading = (socket >= 0);
+    size_t n = (cores > 1) ? (size_t)cores : 1, started = 0;
 
     if (n > BW_HEADER_THREADS_MAX) n = BW_HEADER_THREADS_MAX;
     if (n > count/BW_HEADER_THREADS_MIN) n = count/BW_HEADER_THREADS_MIN;
@@ -562,47 +511,35 @@ static size_t _BWPeerParseHeaders(BRPeerContext *ctx, const uint8_t *headers, si
 
     BWHeaderRange ranges[BW_HEADER_THREADS_MAX];
     pthread_t threads[BW_HEADER_THREADS_MAX];
-    pthread_mutex_t lock;
     pthread_attr_t attr;
-    size_t first = (reading) ? 0 : 1; // the first range on a new thread, range 0 is parsed here without a socket
-
-    pthread_mutex_init(&lock, NULL);
 
     for (size_t t = 0; t < n; t++) {
-        ranges[t] = (BWHeaderRange) { headers, blocks, count*t/n, count*(t + 1)/n, &lock, &done };
+        ranges[t] = (BWHeaderRange) { headers, blocks, count*t/n, count*(t + 1)/n };
     }
 
+    // ranges 1 to n - 1 on new threads, range 0 on this one. a range whose thread can't start is parsed here too
     if (n > 1 && pthread_attr_init(&attr) == 0) {
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
         pthread_attr_setstacksize(&attr, 256*1024); // scrypt's 128k scratch is on the heap
 
-        for (size_t t = first; t < n; t++) {
+        for (size_t t = 1; t < n; t++) {
             if (pthread_create(&threads[t], &attr, _BWHeaderRangeParse, &ranges[t]) == 0) started |= (size_t)1 << t;
         }
 
         pthread_attr_destroy(&attr);
     }
 
-    for (size_t t = 0; t < n; t++) { // a range without a thread, including any that couldn't start, is parsed here
-        if (! (started & ((size_t)1 << t))) _BWHeaderRangeParse(&ranges[t]);
+    _BWHeaderRangeParse(&ranges[0]);
+
+    for (size_t t = 1; t < n; t++) {
+        if (started & ((size_t)1 << t)) pthread_join(threads[t], NULL);
+        else _BWHeaderRangeParse(&ranges[t]);
     }
 
-    while (reading && started) { // read the socket until every range is parsed
-        struct pollfd pfd = { socket, POLLIN, 0 };
+    size_t used = 1;
 
-        if (poll(&pfd, 1, BW_READ_AHEAD_POLL_MS) > 0) reading = _BWPeerReadAhead(ctx, socket);
-        pthread_mutex_lock(&lock);
-        if (done == n) reading = 0;
-        pthread_mutex_unlock(&lock);
-        if (ctx->socket != socket) reading = 0; // disconnected
-    }
-
-    for (size_t t = 0; t < n; t++) {
-        if (started & ((size_t)1 << t)) pthread_join(threads[t], NULL), used++;
-    }
-
-    pthread_mutex_destroy(&lock);
-    return (used > 0) ? used : 1;
+    for (size_t t = 1; t < n; t++) if (started & ((size_t)1 << t)) used++;
+    return used;
 }
 
 // compact filter mode: asks for the batch after a full one, starting from its last header. while the manager has paused
@@ -628,27 +565,7 @@ static void _BWPeerRequestNextHeaders(BRPeer *peer, const uint8_t *headers, size
 // for test.c: parses headers as _BRPeerAcceptHeadersMessage() does, returns the threads used
 size_t BWPeerParseHeadersTest(const uint8_t *headers, size_t count, BRMerkleBlock *blocks[])
 {
-    return _BWPeerParseHeaders(NULL, headers, count, blocks);
-}
-
-// for test.c: parses headers with socket as the peer's connection, sets held to the bytes read from it meanwhile, then
-// reads up to len bytes into buf as the peer thread's message reader would. returns the bytes read into buf
-size_t BWPeerReadAheadTest(BRPeer *peer, int socket, const uint8_t *headers, size_t count, BRMerkleBlock *blocks[],
-                           uint8_t *buf, size_t len, size_t *held)
-{
-    BRPeerContext *ctx = (BRPeerContext *)peer;
-    size_t got = 0;
-    ssize_t n = 1;
-
-    ctx->socket = socket;
-    _BWPeerParseHeaders(ctx, headers, count, blocks);
-    *held = ctx->readAheadLen - ctx->readAheadOff;
-    while (got < len && (n = _BRPeerRead(ctx, socket, &buf[got], len - got)) > 0) got += n;
-    ctx->socket = -1;
-    free(ctx->readAhead);
-    ctx->readAhead = NULL;
-    ctx->readAheadLen = ctx->readAheadOff = 0;
-    return got;
+    return _BWPeerParseHeaders(headers, count, blocks);
 }
 
 static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t msgLen)
@@ -675,7 +592,7 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
         peer_log(peer, "got %zu header(s)", count);
         assert(blocks != NULL || count == 0);
         if (early) _BWPeerRequestNextHeaders(peer, &msg[off], count);
-        if (count > 0) _BWPeerParseHeaders(ctx, &msg[off], count, blocks);
+        if (count > 0) _BWPeerParseHeaders(&msg[off], count, blocks);
 
         for (i = 0; r && i < count; i++) {
             BRMerkleBlock *block = blocks[i];
@@ -729,7 +646,7 @@ static int _BRPeerAcceptHeadersMessage(BRPeer *peer, const uint8_t *msg, size_t 
             size_t i = 0;
 
             assert(blocks != NULL || count == 0);
-            if (count > 0) _BWPeerParseHeaders(ctx, &msg[off], count, blocks); // the request above arrives meanwhile
+            if (count > 0) _BWPeerParseHeaders(&msg[off], count, blocks); // the request above arrives meanwhile
 
             for (i = 0; r && i < count; i++) {
                 BRMerkleBlock *block = blocks[i];
@@ -1341,7 +1258,6 @@ static void *_peerThreadRoutine(void *arg)
         ssize_t n = 0;
 
         assert(payload != NULL);
-        ctx->readAheadLen = ctx->readAheadOff = 0;
         gettimeofday(&tv, NULL);
         ctx->startTime = tv.tv_sec + (double)tv.tv_usec/1000000;
         BRPeerSendVersionMessage(peer);
@@ -1351,7 +1267,7 @@ static void *_peerThreadRoutine(void *arg)
             socket = ctx->socket;
             
             while (socket >= 0 && ! error && len < HEADER_LENGTH) {
-                n = _BRPeerRead(ctx, socket, &header[len], sizeof(header) - len);
+                n = read(socket, &header[len], sizeof(header) - len);
                 if (n > 0) len += n;
                 if (n == 0) error = ECONNRESET;
                 if (n < 0 && errno != EWOULDBLOCK) error = errno;
@@ -1398,7 +1314,7 @@ static void *_peerThreadRoutine(void *arg)
                     msgTimeout = time + MESSAGE_TIMEOUT;
                     
                     while (socket >= 0 && ! error && len < msgLen) {
-                        n = _BRPeerRead(ctx, socket, &payload[len], msgLen - len);
+                        n = read(socket, &payload[len], msgLen - len);
                         if (n > 0) len += n;
                         if (n == 0) error = ECONNRESET;
                         if (n < 0 && errno != EWOULDBLOCK) error = errno;
@@ -1427,9 +1343,6 @@ static void *_peerThreadRoutine(void *arg)
         }
         
         free(payload);
-        free(ctx->readAhead);
-        ctx->readAhead = NULL;
-        ctx->readAheadLen = ctx->readAheadOff = 0;
     }
     
     socket = ctx->socket;
@@ -2060,7 +1973,6 @@ void BRPeerFree(BRPeer *peer)
     if (ctx->pongInfo) array_free(ctx->pongInfo);
     if (ctx->pongCallback) array_free(ctx->pongCallback);
     pthread_mutex_destroy(&ctx->cfHeaderLock);
-    free(ctx->readAhead);
     free(ctx);
 }
 
