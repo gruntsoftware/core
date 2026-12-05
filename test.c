@@ -3111,7 +3111,7 @@ int BWCompactFilterSyncTests()
     return r;
 }
 
-int BWPeerManagerSyncModeTests()
+int BWPeerManagerFilterModeTests()
 {
     int r = 1;
     UInt512 seed = UINT512_ZERO;
@@ -3127,16 +3127,16 @@ int BWPeerManagerSyncModeTests()
     a.u8[12] = b.u8[12] = 192, a.u8[14] = b.u8[14] = 2; // 192.0.2.0/24, reserved for documentation
     a.u8[15] = 1, b.u8[15] = 2;
 
-    // sync mode, bloom by default. with no download peer the active mode is the requested one
-    if (BWPeerManagerSyncMode(manager) != BWSyncModeBloom || BWPeerManagerActiveSyncMode(manager) != BWSyncModeBloom)
-        r = 0, fprintf(stderr, "***FAILED*** %s: default sync mode\n", __func__);
+    // filter mode, bloom by default. with no download peer the active mode is the requested one
+    if (BWPeerManagerFilterMode(manager) != BWFilterModeBloom || BWPeerManagerActiveFilterMode(manager) != BWFilterModeBloom)
+        r = 0, fprintf(stderr, "***FAILED*** %s: default filter mode\n", __func__);
 
-    BWSyncMode modes[] = { BWSyncModeCompactFilters, BWSyncModeBoth, BWSyncModeBoth, BWSyncModeBloom };
+    BWFilterMode modes[] = { BWFilterModeCompact, BWFilterModeBoth, BWFilterModeBoth, BWFilterModeBloom };
 
     for (size_t i = 0; i < sizeof(modes)/sizeof(*modes); i++) {
-        BWPeerManagerSetSyncMode(manager, modes[i]);
-        if (BWPeerManagerSyncMode(manager) != modes[i] || BWPeerManagerActiveSyncMode(manager) != modes[i])
-            r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetSyncMode(%d)\n", __func__, modes[i]);
+        BWPeerManagerSetFilterMode(manager, modes[i]);
+        if (BWPeerManagerFilterMode(manager) != modes[i] || BWPeerManagerActiveFilterMode(manager) != modes[i])
+            r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerSetFilterMode(%d)\n", __func__, modes[i]);
     }
 
     // compact filter api peers need NETWORK and COMPACT_FILTERS
@@ -3814,7 +3814,7 @@ static int _testNodeSync(const BRChainParams *params, uint32_t start, int mutedI
                               _testReachable, NULL);
     BWPeerManagerSetHeaderWindowTest(manager, window);
     BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
-    BWPeerManagerSetSyncMode(manager, BWSyncModeCompactFilters);
+    BWPeerManagerSetFilterMode(manager, BWFilterModeCompact);
     _testPublished = 0, _testPublishError = 0;
     if (r) BRPeerManagerConnect(manager);
 
@@ -3927,7 +3927,7 @@ static UInt256 _testTxHash(const BWTestChain *chain, uint32_t height)
 // syncs chain A, then the nodes switch to branch B and announce its tip. the wallet's transaction at A's last wallet
 // height must end up unconfirmed, B's confirmed, the reorg callback must fire once with the fork, and in compact filter
 // mode the saved chain must be replaced from the fork point
-static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWSyncMode mode, int expectReorg)
+static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWFilterMode mode, int expectReorg)
 {
     int r = 1, phase = 0, wait = 0;
     UInt512 seed = UINT512_ZERO;
@@ -3963,9 +3963,9 @@ static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWSyncMod
                               _testReachable, NULL);
     BWPeerManagerSetReorgCallback(manager, _testReorgDetected);
     BWPeerManagerSetHeaderWindowTest(manager, BW_TEST_WINDOW);
-    if (mode == BWSyncModeCompactFilters) BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
+    if (mode == BWFilterModeCompact) BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
     else BRPeerManagerSetApiPeers(manager, peers, started);
-    BWPeerManagerSetSyncMode(manager, mode);
+    BWPeerManagerSetFilterMode(manager, mode);
     if (r) BRPeerManagerConnect(manager);
 
     for (int t = 0; r && phase < 3 && t < BW_TEST_SYNC_SECONDS*10; t++) {
@@ -4021,11 +4021,11 @@ static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWSyncMod
               _testReorgEvent.newTipHeight <= BW_TEST_CHAIN_LENGTH || _testReorgEvent.newTipHeight > newTip ||
               ! UInt256Eq(_testReorgEvent.newTipHash, _testChainB.hashes[_testReorgEvent.newTipHeight]) ||
               _testReorgEvent.depth != BW_TEST_CHAIN_LENGTH - BW_TEST_FORK_HEIGHT ||
-              _testReorgEvent.syncMode != mode || _testReorgEvent.isSyncing))
+              _testReorgEvent.filterMode != mode || _testReorgEvent.isSyncing))
         r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): reorg event fork %"PRIu32" old %"PRIu32" new %"PRIu32" depth %"
                        PRIu32" mode %d syncing %d\n", __func__, mode, _testReorgEvent.forkHeight,
                        _testReorgEvent.oldTipHeight, _testReorgEvent.newTipHeight, _testReorgEvent.depth,
-                       _testReorgEvent.syncMode, _testReorgEvent.isSyncing);
+                       _testReorgEvent.filterMode, _testReorgEvent.isSyncing);
 
     // A's only wallet transaction above the fork
     oldTx = _testWalletHeights[2];
@@ -4035,12 +4035,12 @@ static int _testNodeReorg(const BRChainParams *params, uint32_t start, BWSyncMod
                        mode, _testReorgEvent.unconfirmedTxCount);
 
     // compact filter mode checks the new branch after the switch, so lastBlock is still the fork point
-    if (r && _testReorgLastHeight != ((mode == BWSyncModeCompactFilters) ? BW_TEST_FORK_HEIGHT :
+    if (r && _testReorgLastHeight != ((mode == BWFilterModeCompact) ? BW_TEST_FORK_HEIGHT :
                                       _testReorgEvent.newTipHeight))
         r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): last block %"PRIu32" during the callback\n", __func__, mode,
                        _testReorgLastHeight);
 
-    if (r && mode == BWSyncModeCompactFilters && _testReplacedTop < BW_TEST_FORK_HEIGHT)
+    if (r && mode == BWFilterModeCompact && _testReplacedTop < BW_TEST_FORK_HEIGHT)
         r = 0, fprintf(stderr, "\n***FAILED*** %s(%d): saved chain not replaced from the fork\n", __func__, mode);
 
     BRTransaction *tx = BRWalletTransactionForHash(wallet, _testTxHash(&_testChainA, oldTx));
@@ -4101,8 +4101,8 @@ int BWPeerManagerCompactFilterNodeTests()
     // a tx the network never relays back times out, while compact filter replies keep arriving
     if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 1)) r = 0;
     // a taller branch replaces the last 60 blocks, which hold one of the wallet's transactions, in both modes
-    if (! _testNodeReorg(&params, start, BWSyncModeCompactFilters, 1)) r = 0;
-    if (! _testNodeReorg(&params, start, BWSyncModeBloom, 1)) r = 0;
+    if (! _testNodeReorg(&params, start, BWFilterModeCompact, 1)) r = 0;
+    if (! _testNodeReorg(&params, start, BWFilterModeBloom, 1)) r = 0;
 
     // with a block checkpoint above the fork, the branch is ignored
     BRCheckPoint checkpoints[] = { genesis, { 4550, UInt256Reverse(_testChainA.hashes[4550]), start + 150*4550,
@@ -4110,8 +4110,8 @@ int BWPeerManagerCompactFilterNodeTests()
     BRChainParams checkpointed = params;
 
     checkpointed.checkpoints = checkpoints, checkpointed.checkpointsCount = 2;
-    if (! _testNodeReorg(&checkpointed, start, BWSyncModeCompactFilters, 0)) r = 0;
-    if (! _testNodeReorg(&checkpointed, start, BWSyncModeBloom, 0)) r = 0;
+    if (! _testNodeReorg(&checkpointed, start, BWFilterModeCompact, 0)) r = 0;
+    if (! _testNodeReorg(&checkpointed, start, BWFilterModeBloom, 0)) r = 0;
     _testServing = &_testChainB;
     _testFreeChain();
     _testServing = &_testChainA;
@@ -4600,8 +4600,8 @@ int BRRunTests()
     // informational only: BIP70 payment protocol isn't used by this wallet, so a failure here doesn't fail the suite
     printf("BWCompactFilterSyncTests...         ");
     printf("%s\n", (BWCompactFilterSyncTests()) ? "success" : (fail++, "***FAIL***"));
-    printf("BWPeerManagerSyncModeTests...       ");
-    printf("%s\n", (BWPeerManagerSyncModeTests()) ? "success" : (fail++, "***FAIL***"));
+    printf("BWPeerManagerFilterModeTests...     ");
+    printf("%s\n", (BWPeerManagerFilterModeTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BWPeerManagerCompactFilterNodeTests... ");
     printf("%s\n", (BWPeerManagerCompactFilterNodeTests()) ? "success" : (fail++, "***FAIL***"));
     printf("BRPeerManagerTests...               ");

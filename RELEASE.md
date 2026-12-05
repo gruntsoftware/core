@@ -20,20 +20,20 @@ mode in 710 s, where bloom mode took 13,004 s. Its peak memory was 71 MB, agains
 ### Added
 
 - **Sync modes** ([#35](https://github.com/gruntsoftware/core/pull/35), [#40](https://github.com/gruntsoftware/core/pull/40)).
-  `BWSyncMode` has three values:
-  - `BWSyncModeBloom`, the default;
-  - `BWSyncModeCompactFilters`;
-  - `BWSyncModeBoth`, which uses compact filters when a filter-serving download peer is connected, and bloom
+  `BWFilterMode` has three values:
+  - `BWFilterModeBloom`, the default;
+  - `BWFilterModeCompact`;
+  - `BWFilterModeBoth`, which uses compact filters when a filter-serving download peer is connected, and bloom
     otherwise.
 
-  `BWPeerManagerSetSyncMode()` is thread-safe and can be called while connected. Peers the new mode doesn't use are
+  `BWPeerManagerSetFilterMode()` is thread-safe and can be called while connected. Peers the new mode doesn't use are
   replaced, and the active mode changes at the next download peer selection. There are also
-  `BWPeerManagerSyncMode()`, `BWPeerManagerActiveSyncMode()`, `BWPeerManagerCompactFilterPeerCount()` and
+  `BWPeerManagerFilterMode()`, `BWPeerManagerActiveFilterMode()`, `BWPeerManagerCompactFilterPeerCount()` and
   `BWPeerManagerBloomPeerCount()`, so apps can choose a mode by network type, sync progress or peer availability.
 - **`BWPeerManagerSetCompactFilterApiPeers()`** ([#35](https://github.com/gruntsoftware/core/pull/35)). The app
   fetches `https://api.grunt.ltd/v1/litecoin/compact-filter-nodes` and passes the nodes in. Peers must advertise
   `SERVICES_NODE_NETWORK` and `BW_SERVICES_NODE_COMPACT_FILTERS` (bit 6). Otherwise it follows the same rules as
-  `BRPeerManagerSetApiPeers()`. In `BWSyncModeBoth`, these peers are tried before the bloom API peers.
+  `BRPeerManagerSetApiPeers()`. In `BWFilterModeBoth`, these peers are tried before the bloom API peers.
 - **Compact filter sync** ([#36](https://github.com/gruntsoftware/core/pull/36),
   [#38](https://github.com/gruntsoftware/core/pull/38)). The design follows ltcsuite/neutrino.
   - Filter headers are checked against 53 hardcoded mainnet filter-header checkpoints (31 on testnet), against
@@ -49,11 +49,11 @@ mode in 710 s, where bloom mode took 13,004 s. Its peak memory was 71 MB, agains
   - Unconfirmed transactions arrive through `inv` relay and are matched locally, and new blocks at the tip go
     through the same filter path.
 - **`BWPeerManagerSetReorgCallback()`** ([#39](https://github.com/gruntsoftware/core/pull/39)). Optional. It's
-  called once for each chain reorganization the manager switches to, in either sync mode, with a `BWReorgEvent`
+  called once for each chain reorganization the manager switches to, in either filter mode, with a `BWReorgEvent`
   that carries:
   - the fork height;
   - the old and new tips;
-  - the depth and the sync mode;
+  - the depth and the filter mode;
   - whether a sync was in progress;
   - the wallet transactions that went back to unconfirmed.
 
@@ -112,12 +112,12 @@ mode in 710 s, where bloom mode took 13,004 s. Its peak memory was 71 MB, agains
   - `BWFullBlockTests` and `BWPeerCompactFilterTests`, using real mainnet block 3221073;
   - `BWMerkleBlockFromTxHashesTests`, with 135 cases;
   - `BWCompactFilterSyncTests`;
-  - `BWPeerManagerSyncModeTests`.
+  - `BWPeerManagerFilterModeTests`.
 - `BWPeerManagerCompactFilterNodeTests` runs 3 fake Litecoin nodes on localhost. It covers:
   - a node that never answers recent filter headers, as an ordinary peer and as the download peer;
   - block announcements during a header download;
   - a publish timeout;
-  - reorgs in both sync modes, including a fork that isn't taller and a fork below a block checkpoint.
+  - reorgs in both filter modes, including a fork that isn't taller and a fork below a block checkpoint.
 - Live mainnet runs with a throwaway harness, not in the repo:
   - compact filter mode matched the bloom baseline: 38 transactions, with identical heights and balance;
   - a 0-conf payment arrived through `inv` relay and confirmed in the next block;
