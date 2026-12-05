@@ -18,12 +18,12 @@ extern "C" {
 
 #define PEER_MAX_CONNECTIONS 8
 
-// how the chain is synced, see BWPeerManagerSetSyncMode()
+// how the chain is synced, see BWPeerManagerSetFilterMode()
 typedef enum {
-    BWSyncModeBloom = 0,       // BIP37 bloom filters, the default
-    BWSyncModeCompactFilters,  // BIP157/158 compact block filters
-    BWSyncModeBoth             // either: compact filters when a filter-serving download peer is connected, else bloom
-} BWSyncMode;
+    BWFilterModeBloom = 0, // BIP37 bloom filters, the default
+    BWFilterModeCompact,   // BIP157/158 compact block filters
+    BWFilterModeBoth       // either: compact filters when a filter-serving download peer is connected, else bloom
+} BWFilterMode;
 
 typedef struct BRPeerManagerStruct BRPeerManager;
 
@@ -55,13 +55,13 @@ typedef struct {
     uint32_t newTipHeight; // tip of the branch switched to. in compact filter mode its blocks are checked after this,
     UInt256 newTipHash;    // so BRPeerManagerLastBlockHeight() is forkHeight until they are
     uint32_t depth;        // blocks disconnected from the old main chain, oldTipHeight - forkHeight
-    BWSyncMode syncMode;   // sync mode in use when the reorg happened
+    BWFilterMode filterMode; // filter mode in use when the reorg happened
     int isSyncing;         // true if the chain download wasn't complete when the reorg happened
     const UInt256 *unconfirmedTxHashes; // wallet transactions confirmed above forkHeight, now unconfirmed
     size_t unconfirmedTxCount;
 } BWReorgEvent;
 
-// optional: called once for each chain reorganization the manager switches to, in either sync mode. info is the info
+// optional: called once for each chain reorganization the manager switches to, in either filter mode. info is the info
 // pointer passed to BRPeerManagerSetCallbacks(). event and its unconfirmedTxHashes are only valid during the call. it's
 // called without the manager lock held, so the callback may call BRPeerManager functions. wallet transactions that
 // confirm again on the new branch are reported through txStatusUpdate and the wallet's callbacks, after this. not
@@ -73,7 +73,7 @@ void BRPeerManagerSetFixedPeer(BRPeerManager *manager, UInt128 address, uint16_t
 // sets the preferred peers, replacing any set earlier. core doesn't make http requests, so the app fetches these from
 // https://api.grunt.ltd/v1/litecoin/nodes and passes them in, with each node's "flags" value as BRPeer.services
 // - peers that don't advertise SERVICES_NODE_NETWORK and SERVICES_NODE_BLOOM are ignored
-// - used in BWSyncModeBloom and BWSyncModeBoth, see BWPeerManagerSetCompactFilterApiPeers() for compact filter peers
+// - used in BWFilterModeBloom and BWFilterModeBoth, see BWPeerManagerSetCompactFilterApiPeers() for compact filter peers
 // - a port of 0 means the standard port, timestamp and flags are ignored
 // - they're tried before any other peer, except that 2 connections are reserved for non-api peers
 // - other peers, including the hardcoded backup peers, take over if there are too few api peers or they don't work
@@ -85,15 +85,15 @@ size_t BRPeerManagerSetApiPeers(BRPeerManager *manager, const BRPeer peers[], si
 // sets the preferred compact filter peers, replacing any set earlier. the app fetches these from
 // https://api.grunt.ltd/v1/litecoin/compact-filter-nodes and passes them in the same way as BRPeerManagerSetApiPeers()
 // - peers that don't advertise SERVICES_NODE_NETWORK and BW_SERVICES_NODE_COMPACT_FILTERS are ignored
-// - used in BWSyncModeCompactFilters, and tried before the BRPeerManagerSetApiPeers() peers in BWSyncModeBoth
+// - used in BWFilterModeCompact, and tried before the BRPeerManagerSetApiPeers() peers in BWFilterModeBoth
 // - otherwise the same rules as BRPeerManagerSetApiPeers()
 // returns the number of peers accepted
 size_t BWPeerManagerSetCompactFilterApiPeers(BRPeerManager *manager, const BRPeer peers[], size_t peersCount);
 
-// selects how the chain is synced, BWSyncModeBloom by default. the mobile clients choose, e.g. by network type and
+// selects how the chain is synced, BWFilterModeBloom by default. the mobile clients choose, e.g. by network type and
 // sync progress. thread-safe, and can be called while connected:
-// - each peer's mode is fixed when it connects. in BWSyncModeCompactFilters every new peer is a compact filter peer.
-//   in BWSyncModeBoth a new peer is a compact filter peer if it is known to advertise compact filters, otherwise a
+// - each peer's mode is fixed when it connects. in BWFilterModeCompact every new peer is a compact filter peer.
+//   in BWFilterModeBoth a new peer is a compact filter peer if it is known to advertise compact filters, otherwise a
 //   bloom filter peer. compact filter peers must advertise BW_SERVICES_NODE_COMPACT_FILTERS, bloom peers
 //   SERVICES_NODE_BLOOM, or they're disconnected after the handshake
 // - changing mode disconnects the connected peers the new mode doesn't use, and new peers are connected in their
@@ -101,14 +101,14 @@ size_t BWPeerManagerSetCompactFilterApiPeers(BRPeerManager *manager, const BRPee
 // - compact filter mode downloads every block filter since a week before the wallet's earliest key time, about
 //   0.5-4 KB per recent block, plus each block that matches. wallet scripts are matched on the device, so peers see
 //   which blocks it fetches but not the wallet's addresses. neither mode sees MWEB outputs
-void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode);
+void BWPeerManagerSetFilterMode(BRPeerManager *manager, BWFilterMode mode);
 
-// the mode set with BWPeerManagerSetSyncMode()
-BWSyncMode BWPeerManagerSyncMode(BRPeerManager *manager);
+// the mode set with BWPeerManagerSetFilterMode()
+BWFilterMode BWPeerManagerFilterMode(BRPeerManager *manager);
 
-// the mode the current download peer syncs with: BWSyncModeCompactFilters or BWSyncModeBloom. when there's no download
-// peer, this returns the mode set with BWPeerManagerSetSyncMode()
-BWSyncMode BWPeerManagerActiveSyncMode(BRPeerManager *manager);
+// the mode the current download peer syncs with: BWFilterModeCompact or BWFilterModeBloom. when there's no download
+// peer, this returns the mode set with BWPeerManagerSetFilterMode()
+BWFilterMode BWPeerManagerActiveFilterMode(BRPeerManager *manager);
 
 // number of connected peers (handshake complete) advertising BW_SERVICES_NODE_COMPACT_FILTERS
 size_t BWPeerManagerCompactFilterPeerCount(BRPeerManager *manager);

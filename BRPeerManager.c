@@ -218,7 +218,7 @@ struct BRPeerManagerStruct {
     BRPeer *peers, *downloadPeer, fixedPeer, **connectedPeers;
     BRPeer *apiPeers; // preferred peers, see BRPeerManagerSetApiPeers(), flags is non-zero once a peer has failed
     BRPeer *cfApiPeers; // preferred compact filter peers, see BWPeerManagerSetCompactFilterApiPeers(), flags as above
-    BWSyncMode syncMode; // see BWPeerManagerSetSyncMode()
+    BWFilterMode filterMode; // see BWPeerManagerSetFilterMode()
 
     // compact filter (BIP157) sync, see _BWPeerManagerCompactFilterProgress(). called with lock held throughout
     BRMerkleBlock **cfHeaders;     // headers past lastBlock in height order, not yet checked for wallet tx, owned
@@ -336,7 +336,7 @@ static void _BWPeerManagerReorg(BRPeerManager *manager, uint32_t forkHeight, con
     event->newTipHeight = newTip->height;
     event->newTipHash = newTip->blockHash;
     event->depth = manager->lastBlock->height - forkHeight;
-    event->syncMode = (_BWPeerManagerCompactFilterActive(manager)) ? BWSyncModeCompactFilters : BWSyncModeBloom;
+    event->filterMode = (_BWPeerManagerCompactFilterActive(manager)) ? BWFilterModeCompact : BWFilterModeBloom;
     event->isSyncing = (manager->lastBlock->height < manager->estimatedHeight);
     event->unconfirmedTxHashes = hashes;
     event->unconfirmedTxCount = count;
@@ -348,24 +348,24 @@ static void _BWPeerManagerReorg(BRPeerManager *manager, uint32_t forkHeight, con
 }
 
 // true if a new peer with the given known services should connect as a compact filter peer, see
-// BWPeerManagerSetSyncMode(). services may be assumed rather than advertised (dns and backup peers assume bloom)
+// BWPeerManagerSetFilterMode(). services may be assumed rather than advertised (dns and backup peers assume bloom)
 static int _BWPeerManagerUsesCompactFilters(const BRPeerManager *manager, uint64_t services)
 {
-    switch (manager->syncMode) {
-        case BWSyncModeCompactFilters: return 1;
-        case BWSyncModeBoth: return ((services & BW_SERVICES_NODE_COMPACT_FILTERS) != 0);
+    switch (manager->filterMode) {
+        case BWFilterModeCompact: return 1;
+        case BWFilterModeBoth: return ((services & BW_SERVICES_NODE_COMPACT_FILTERS) != 0);
         default: return 0;
     }
 }
 
-// true if the current sync mode uses a connected peer of this peer's mode
+// true if the current filter mode uses a connected peer of this peer's mode
 static int _BWPeerManagerPeerModeAllowed(const BRPeerManager *manager, BRPeer *peer)
 {
     int cf = BWPeerCompactFilterMode(peer);
 
-    switch (manager->syncMode) {
-        case BWSyncModeCompactFilters: return cf;
-        case BWSyncModeBoth: return 1;
+    switch (manager->filterMode) {
+        case BWFilterModeCompact: return cf;
+        case BWFilterModeBoth: return 1;
         default: return ! cf;
     }
 }
@@ -2900,8 +2900,8 @@ static void _peerConnected(void *info)
         peer_log(peer, "node doesn't support SPV mode");
         _BRPeerManagerPeerRejected(manager, peer);
     }
-    else if (! _BWPeerManagerPeerModeAllowed(manager, peer)) { // the sync mode changed while it was connecting
-        peer_log(peer, "%s peer not used in the current sync mode", BWPeerCompactFilterMode(peer) ?
+    else if (! _BWPeerManagerPeerModeAllowed(manager, peer)) { // the filter mode changed while it was connecting
+        peer_log(peer, "%s peer not used in the current filter mode", BWPeerCompactFilterMode(peer) ?
                  "compact filter" : "bloom filter");
         BRPeerDisconnect(peer);
     }
@@ -2944,7 +2944,7 @@ static void _peerConnected(void *info)
             if (BRPeerConnectStatus(p) != BRPeerStatusConnected) continue;
             if (! _BWPeerManagerPeerModeAllowed(manager, p)) continue; // being disconnected after a mode change
 
-            if (manager->syncMode == BWSyncModeBoth && BWPeerCompactFilterMode(p) != BWPeerCompactFilterMode(peer)) {
+            if (manager->filterMode == BWFilterModeBoth && BWPeerCompactFilterMode(p) != BWPeerCompactFilterMode(peer)) {
                 // prefer a compact filter peer, unless it's behind by more than the 10 blocks allowed for a synced
                 // node above (peers report their tip at handshake time, so a block or two apart is normal)
                 if (BWPeerCompactFilterMode(p) && BRPeerLastBlock(p) + 10 >= BRPeerLastBlock(peer)) peer = p;
@@ -3915,7 +3915,7 @@ BRPeerManager *BRPeerManagerNew(const BRChainParams *params, BRWallet *wallet, u
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
     array_new(manager->apiPeers, 0);
     array_new(manager->cfApiPeers, 0);
-    manager->syncMode = BWSyncModeBloom;
+    manager->filterMode = BWFilterModeBloom;
     array_new(manager->cfHeaders, 0);
     manager->cfHeaderWindow = BW_CF_HEADER_WINDOW;
     array_new(manager->cfFork, 0);
@@ -4116,16 +4116,16 @@ size_t BWPeerManagerSetCompactFilterApiPeers(BRPeerManager *manager, const BRPee
 }
 
 // see declaration in BRPeerManager.h
-void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode)
+void BWPeerManagerSetFilterMode(BRPeerManager *manager, BWFilterMode mode)
 {
     assert(manager != NULL);
-    assert(mode == BWSyncModeBloom || mode == BWSyncModeCompactFilters || mode == BWSyncModeBoth);
+    assert(mode == BWFilterModeBloom || mode == BWFilterModeCompact || mode == BWFilterModeBoth);
     pthread_mutex_lock(&manager->lock);
 
-    if (manager->syncMode != mode) {
-        manager_log("sync mode %d -> %d", manager->syncMode, mode);
-        manager->syncMode = mode;
-        if (mode == BWSyncModeBloom) _BWPeerManagerCompactFilterReset(manager); // bloom resumes from lastBlock
+    if (manager->filterMode != mode) {
+        manager_log("filter mode %d -> %d", manager->filterMode, mode);
+        manager->filterMode = mode;
+        if (mode == BWFilterModeBloom) _BWPeerManagerCompactFilterReset(manager); // bloom resumes from lastBlock
 
         // the disconnected peers are replaced by peers of the new mode when _peerDisconnected() reconnects
         for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
@@ -4139,26 +4139,26 @@ void BWPeerManagerSetSyncMode(BRPeerManager *manager, BWSyncMode mode)
 }
 
 // see declaration in BRPeerManager.h
-BWSyncMode BWPeerManagerSyncMode(BRPeerManager *manager)
+BWFilterMode BWPeerManagerFilterMode(BRPeerManager *manager)
 {
-    BWSyncMode mode;
+    BWFilterMode mode;
 
     assert(manager != NULL);
     pthread_mutex_lock(&manager->lock);
-    mode = manager->syncMode;
+    mode = manager->filterMode;
     pthread_mutex_unlock(&manager->lock);
     return mode;
 }
 
 // see declaration in BRPeerManager.h
-BWSyncMode BWPeerManagerActiveSyncMode(BRPeerManager *manager)
+BWFilterMode BWPeerManagerActiveFilterMode(BRPeerManager *manager)
 {
-    BWSyncMode mode;
+    BWFilterMode mode;
 
     assert(manager != NULL);
     pthread_mutex_lock(&manager->lock);
-    if (! manager->downloadPeer) mode = manager->syncMode;
-    else mode = (BWPeerCompactFilterMode(manager->downloadPeer)) ? BWSyncModeCompactFilters : BWSyncModeBloom;
+    if (! manager->downloadPeer) mode = manager->filterMode;
+    else mode = (BWPeerCompactFilterMode(manager->downloadPeer)) ? BWFilterModeCompact : BWFilterModeBloom;
     pthread_mutex_unlock(&manager->lock);
     return mode;
 }
@@ -4269,7 +4269,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
         array_new(cfApiPeers, array_count(manager->cfApiPeers));
 
         // bloom filter api peers in bloom and both modes, compact filter api peers in compact filter and both modes
-        for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->syncMode != BWSyncModeCompactFilters &&
+        for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->filterMode != BWFilterModeCompact &&
              i < array_count(manager->apiPeers); i++) {
             if (manager->apiPeers[i].flags == 0) array_add(apiPeers, manager->apiPeers[i]);
         }
@@ -4281,7 +4281,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
                 manager->cfApiPeers[i - 1].flags = 0;
             }
 
-            for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->syncMode != BWSyncModeBloom &&
+            for (size_t i = 0; UInt128IsZero(manager->fixedPeer.address) && manager->filterMode != BWFilterModeBloom &&
                  i < array_count(manager->cfApiPeers); i++) {
                 if (manager->cfApiPeers[i].flags == 0) array_add(cfApiPeers, manager->cfApiPeers[i]);
             }

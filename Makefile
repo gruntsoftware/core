@@ -6,6 +6,9 @@
 #   make test       - build and run tests
 #   make clean      - remove build artifacts
 #   make testnet    - build and run tests against Litecoin testnet
+#
+# The test binary goes to ../core-test-runs when that folder exists, otherwise
+# to the repo root (as on CI). Override with: make test TEST_RUN_DIR=<dir>
 
 CC       ?= gcc
 CFLAGS   = -std=c99 -D_DEFAULT_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
@@ -46,7 +49,8 @@ TEST_OBJ = $(TEST_SRC:.c=.o)
 ALL_OBJS = $(LIB_OBJS) $(TEST_OBJ)
 
 # Output binary
-TEST_BIN = test_runner
+TEST_RUN_DIR ?= $(if $(wildcard ../core-test-runs/.),../core-test-runs,.)
+TEST_BIN = $(TEST_RUN_DIR)/test_runner
 
 .PHONY: all test testnet clean
 
@@ -62,14 +66,14 @@ test: $(TEST_BIN)
 	@echo "============================="
 	@echo "Running gruntsoftware/core tests"
 	@echo "============================="
-	./$(TEST_BIN)
+	$(TEST_BIN)
 
 testnet: CFLAGS += -DLITECOIN_TESTNET=1
 testnet: clean $(TEST_BIN)
 	@echo "============================="
 	@echo "Running tests (TESTNET)"
 	@echo "============================="
-	./$(TEST_BIN)
+	$(TEST_BIN)
 
 clean:
 	rm -f $(ALL_OBJS) $(TEST_BIN)

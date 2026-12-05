@@ -97,7 +97,7 @@ For the full, up-to-date changelog see [GitHub Releases](https://github.com/grun
 ### **v11.0.0**  [PR [#30](https://github.com/gruntsoftware/core/pull/30)–[#40](https://github.com/gruntsoftware/core/pull/40)]
 ---
 #### ✨ Compact Block Filter Sync (BIP157/158)
-- **New sync modes**: `BWPeerManagerSetSyncMode()` chooses `BWSyncModeBloom` (the default), `BWSyncModeCompactFilters` or `BWSyncModeBoth`. Apps pass compact filter peers from `https://api.grunt.ltd/v1/litecoin/compact-filter-nodes` with `BWPeerManagerSetCompactFilterApiPeers()`.
+- **New filter modes**: `BWPeerManagerSetFilterMode()` chooses `BWFilterModeBloom` (the default), `BWFilterModeCompact` or `BWFilterModeBoth`. Apps pass compact filter peers from `https://api.grunt.ltd/v1/litecoin/compact-filter-nodes` with `BWPeerManagerSetCompactFilterApiPeers()`.
 - **Verified like neutrino**: filter headers are checked against hardcoded checkpoints and across several peers, disagreements are settled from the block itself, and lying peers are banned for the session. Wallet scripts are matched on the device, so peers don't learn the wallet's addresses.
 - **Live mainnet result**: same transactions, heights and balance as bloom mode, in 710 s where bloom mode took 13,004 s, with a 71 MB peak. 0-conf payments arrive through `inv` relay.
 - **New `BWPeerManagerSetReorgCallback()`**: reports each chain reorganization in either mode, with the fork height, both tips, the depth and the wallet transactions that went back to unconfirmed.
