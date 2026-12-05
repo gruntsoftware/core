@@ -33,6 +33,13 @@
 #define PEER_FLAG_SYNCED      0x01
 #define PEER_FLAG_NEEDSUPDATE 0x02
 #define PEER_FLAG_API         0x04 // connection was picked from the api peers
+#define PEER_FLAG_RETIRED     0x08 // disconnected on purpose once synced, not a failure
+
+// connections kept once the wallet is synced. enough for compact filter headers past the last checkpoint to be agreed
+// by BW_CF_RECENT_PEERS_MAX peers, and for an unconfirmed transaction to need relays from more than one peer before
+// it's shown as verified (relayCount >= maxConnectCount). a single peer could feed the wallet a fake unconfirmed
+// payment or hide new blocks, so this must stay above 1
+#define BW_PEER_IDLE_CONNECTIONS 3
 
 // Privacy shield: max blocks buffered from the verification peer awaiting cross-comparison
 #define PRIVACY_BLOCK_BUFFER_CAP 64
@@ -215,6 +222,7 @@ struct BRPeerManagerStruct {
     const BRChainParams *params;
     BRWallet *wallet;
     int isConnected, connectFailureCount, misbehavinCount, dnsThreadCount, maxConnectCount, peerThreadCount;
+    int syncConnectCount; // maxConnectCount while syncing, it drops to BW_PEER_IDLE_CONNECTIONS once synced
     BRPeer *peers, *downloadPeer, fixedPeer, **connectedPeers;
     BRPeer *apiPeers; // preferred peers, see BRPeerManagerSetApiPeers(), flags is non-zero once a peer has failed
     BRPeer *cfApiPeers; // preferred compact filter peers, see BWPeerManagerSetCompactFilterApiPeers(), flags as above
@@ -899,6 +907,78 @@ static void _BRPeerManagerCancelPublishTimeouts(BRPeerManager *manager)
     }
 }
 
+static int _BWPeerManagerIsBanned(BRPeerManager *manager, const BRPeer *peer);
+
+// marks which of count peers to keep once synced: the download peer, then peers that serve compact filters when
+// preferCf is set (they agree on recent filter headers), then the lowest ping. returns how many are kept
+size_t BWPeerManagerIdlePeersToKeep(size_t count, const int isCf[], const double pingTime[], size_t downloadIndex,
+                                    int preferCf, size_t keepMax, int keep[])
+{
+    size_t kept = 0;
+
+    for (size_t i = 0; i < count; i++) keep[i] = 0;
+    if (downloadIndex < count && kept < keepMax) keep[downloadIndex] = 1, kept++;
+
+    for (int pass = (preferCf) ? 0 : 1; pass < 2; pass++) {
+        while (kept < keepMax) {
+            size_t best = SIZE_MAX;
+
+            for (size_t i = 0; i < count; i++) {
+                if (keep[i] || (pass == 0 && ! isCf[i])) continue;
+                if (best == SIZE_MAX || pingTime[i] < pingTime[best]) best = i;
+            }
+
+            if (best == SIZE_MAX) break;
+            keep[best] = 1, kept++;
+        }
+    }
+
+    return kept;
+}
+
+// once synced, keep BW_PEER_IDLE_CONNECTIONS peers and disconnect the rest. each disconnected peer's thread exits.
+// every connected peer relays every new mempool transaction in compact filter mode (there's no bloom filter), so idle
+// peers cost the app bandwidth, CPU and memory. the full count comes back when the next sync starts
+// (BRPeerManagerConnect)
+static void _BWPeerManagerRetireIdlePeers(BRPeerManager *manager)
+{
+    size_t n = 0, downloadIndex = SIZE_MAX, idle = BW_PEER_IDLE_CONNECTIONS;
+    BRPeer *peers[PEER_MAX_CONNECTIONS];
+    int isCf[PEER_MAX_CONNECTIONS], keep[PEER_MAX_CONNECTIONS];
+    double pingTime[PEER_MAX_CONNECTIONS];
+
+    if (manager->maxConnectCount == 0 || manager->syncConnectCount <= (int)idle) return; // disconnecting, fixed peer
+    if (manager->verifyPeer) return; // privacy shield still cross-checking
+
+    for (size_t i = array_count(manager->publishedTx); i > 0; i--) { // a send is waiting for peers to relay it back
+        if (manager->publishedTx[i - 1].callback != NULL) return;
+    }
+
+    manager->maxConnectCount = (int)idle;
+
+    for (size_t i = 0; i < array_count(manager->connectedPeers) && n < PEER_MAX_CONNECTIONS; i++) {
+        BRPeer *p = manager->connectedPeers[i];
+
+        if (BRPeerConnectStatus(p) != BRPeerStatusConnected) continue;
+        if (p == manager->downloadPeer) downloadIndex = n;
+        isCf[n] = (BWPeerCompactFilterMode(p) && (p->services & BW_SERVICES_NODE_COMPACT_FILTERS) != 0 &&
+                   ! _BWPeerManagerIsBanned(manager, p));
+        pingTime[n] = BRPeerPingTime(p);
+        peers[n++] = p;
+    }
+
+    if (n <= idle) return;
+    BWPeerManagerIdlePeersToKeep(n, isCf, pingTime, downloadIndex, _BWPeerManagerCompactFilterActive(manager),
+                                 idle, keep);
+
+    for (size_t i = 0; i < n; i++) {
+        if (keep[i]) continue;
+        peer_log(peers[i], "synced, retiring idle connection (keeping %zu)", idle);
+        peers[i]->flags |= PEER_FLAG_RETIRED;
+        BRPeerDisconnect(peers[i]);
+    }
+}
+
 static void _mempoolDone(void *info, int success)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
@@ -914,6 +994,7 @@ static void _mempoolDone(void *info, int success)
             peer_log(peer, "sync succeeded");
             syncFinished = 1;
             _BRPeerManagerSyncStopped(manager);
+            _BWPeerManagerRetireIdlePeers(manager);
         }
 
         _BRPeerManagerRequestUnrelayedTx(manager, peer);
@@ -2867,6 +2948,20 @@ static int _BWCfReplaceDownloadPeer(BRPeerManager *manager, BRPeer *gone)
     return 1;
 }
 
+// connected peers other than except
+static int _BWPeerManagerConnectedCount(BRPeerManager *manager, const BRPeer *except)
+{
+    int count = 0;
+
+    for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
+        BRPeer *p = manager->connectedPeers[i - 1];
+
+        if (p != except && BRPeerConnectStatus(p) == BRPeerStatusConnected) count++;
+    }
+
+    return count;
+}
+
 static void _peerConnected(void *info)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
@@ -2899,6 +2994,12 @@ static void _peerConnected(void *info)
              (peer->services & SERVICES_NODE_BLOOM) != SERVICES_NODE_BLOOM) {
         peer_log(peer, "node doesn't support SPV mode");
         _BRPeerManagerPeerRejected(manager, peer);
+    }
+    else if (manager->syncStartHeight == 0 && manager->maxConnectCount < manager->syncConnectCount &&
+             peer != manager->downloadPeer && _BWPeerManagerConnectedCount(manager, peer) >= manager->maxConnectCount) {
+        peer_log(peer, "synced, retiring extra connection");
+        peer->flags |= PEER_FLAG_RETIRED;
+        BRPeerDisconnect(peer);
     }
     else if (! _BWPeerManagerPeerModeAllowed(manager, peer)) { // the filter mode changed while it was connecting
         peer_log(peer, "%s peer not used in the current filter mode", BWPeerCompactFilterMode(peer) ?
@@ -3015,6 +3116,9 @@ static void _peerDisconnected(void *info, int error)
 
     void *txInfo[array_count(manager->publishedTx)];
     void (*txCallback[array_count(manager->publishedTx)])(void *, int);
+
+    // retired on purpose once synced: keep it in the saved peers, and don't count it as a failed connection
+    if ((peer->flags & PEER_FLAG_RETIRED) != 0) error = 0;
 
     if (error == EPROTO) { // if it's protocol error, the peer isn't following standard policy
         _BRPeerManagerPeerMisbehavin(manager, peer);
@@ -3913,6 +4017,7 @@ BRPeerManager *BRPeerManagerNew(const BRChainParams *params, BRWallet *wallet, u
     manager->earliestKeyTime = earliestKeyTime;
     manager->averageTxPerBlock = 1400;
     manager->maxConnectCount = PEER_MAX_CONNECTIONS;
+    manager->syncConnectCount = PEER_MAX_CONNECTIONS;
     array_new(manager->peers, peersCount);
     if (peers) array_add_array(manager->peers, peers, peersCount);
     qsort(manager->peers, array_count(manager->peers), sizeof(*manager->peers), _peerTimestampCompare);
@@ -4058,6 +4163,7 @@ void BRPeerManagerSetFixedPeer(BRPeerManager *manager, UInt128 address, uint16_t
     BRPeerManagerDisconnect(manager);
     pthread_mutex_lock(&manager->lock);
     manager->maxConnectCount = UInt128IsZero(address) ? PEER_MAX_CONNECTIONS : 1;
+    manager->syncConnectCount = manager->maxConnectCount;
     manager->fixedPeer = ((BRPeer) { address, port, 0, 0, 0 });
     array_clear(manager->peers);
     _BRPeerManagerApiPeersReset(manager);
@@ -4233,6 +4339,7 @@ void BRPeerManagerConnect(BRPeerManager *manager)
     if ((! manager->downloadPeer || manager->lastBlock->height < manager->estimatedHeight) &&
         manager->syncStartHeight == 0) {
         manager->syncStartHeight = manager->lastBlock->height + 1;
+        if (manager->maxConnectCount > 0) manager->maxConnectCount = manager->syncConnectCount; // back from idle
         pthread_mutex_unlock(&manager->lock);
         if (manager->syncStarted) manager->syncStarted(manager->info);
         pthread_mutex_lock(&manager->lock);

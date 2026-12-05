@@ -4323,6 +4323,9 @@ int BWPeerManagerCompactFilterNodeTests()
     return r;
 }
 
+size_t BWPeerManagerIdlePeersToKeep(size_t count, const int isCf[], const double pingTime[], size_t downloadIndex,
+                                    int preferCf, size_t keepMax, int keep[]);
+
 int BRPeerManagerTests()
 {
     int r = 1;
@@ -4362,6 +4365,27 @@ int BRPeerManagerTests()
 
     if (BRPeerManagerSetApiPeers(manager, many, 300) != 175) // capped
         r = 0, fprintf(stderr, "***FAILED*** %s: BRPeerManagerSetApiPeers() test 4\n", __func__);
+
+    // peers kept once synced: the download peer, then compact filter peers, then the lowest ping
+    int isCf[8] = { 0, 1, 0, 1, 1, 0, 0, 1 }, keep[8];
+    double ping[8] = { 0.01, 0.30, 0.02, 0.05, 0.20, 0.03, 0.04, 0.10 };
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, 6, 1, 3, keep) != 3 || ! keep[6] || ! keep[3] || ! keep[7] ||
+        keep[0] || keep[1] || keep[2] || keep[4] || keep[5])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() compact filter\n", __func__);
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, 6, 0, 3, keep) != 3 || ! keep[6] || ! keep[0] || ! keep[2] ||
+        keep[1] || keep[3] || keep[4] || keep[5] || keep[7])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() bloom filter\n", __func__);
+
+    isCf[3] = isCf[4] = isCf[7] = 0; // one compact filter peer left: fill up with the fastest others
+
+    if (BWPeerManagerIdlePeersToKeep(8, isCf, ping, SIZE_MAX, 1, 3, keep) != 3 || ! keep[1] || ! keep[0] ||
+        ! keep[2] || keep[3] || keep[4] || keep[5] || keep[6] || keep[7])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() few compact filter peers\n", __func__);
+
+    if (BWPeerManagerIdlePeersToKeep(2, isCf, ping, 0, 1, 3, keep) != 2 || ! keep[0] || ! keep[1])
+        r = 0, fprintf(stderr, "***FAILED*** %s: BWPeerManagerIdlePeersToKeep() fewer than idle\n", __func__);
 
     BRPeerManagerFree(manager);
     BRWalletFree(wallet);
