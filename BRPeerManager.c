@@ -3182,7 +3182,9 @@ static void _peerRelayedPeers(void *info, const BRPeer peers[], size_t peersCoun
 }
 
 // a compact filter peer announced a block. headers are requested with the chain's block locators, which a node finds
-// after a reorg too. during a header download only the download peer asks, other peers' headers would repeat its
+// after a reorg too. during a header download only the download peer asks, other peers' headers would repeat its: a
+// peer sent a full batch asks for the next one itself, so one request from another peer streams the rest of the chain
+// from it too. no pending headers isn't enough to tell, headers a week before earliestKeyTime join the chain directly
 static void _peerBlockAnnounced(void *info)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
@@ -3191,7 +3193,8 @@ static void _peerBlockAnnounced(void *info)
     pthread_mutex_lock(&manager->lock);
 
     if (_BWPeerManagerCompactFilterActive(manager) && BWPeerCompactFilterMode(peer) &&
-        (peer == manager->downloadPeer || array_count(manager->cfHeaders) == 0)) {
+        (peer == manager->downloadPeer ||
+         (array_count(manager->cfHeaders) == 0 && manager->lastBlock->height >= manager->estimatedHeight))) {
         _BWCfSendGetheaders(manager, peer);
     }
 

@@ -3224,6 +3224,7 @@ typedef struct {
     int relayTxs;   // announces a new transaction every second
     int handshakeDelay; // milliseconds before answering version, so the nodes connect in a known order
     int announceBlocks; // announces the chain tip right after each full headers batch
+    int reannounce;     // announces the chain tip again every 100ms, as the real network's peers each announce blocks
     uint8_t *served; // times each height started a headers batch, when not NULL
     volatile int stop;
     pthread_t thread;
@@ -3667,6 +3668,7 @@ static void _testNodeServe(BWTestNode *node, int fd)
     time_t lastRelay = time(NULL);
     int handshake = 0;
     UInt256 announced = _testChain.hashes[_testTip];
+    struct timespec lastAnnounce = { 0, 0 }, now;
 
 #ifdef SO_NOSIGPIPE
     int one = 1;
@@ -3696,6 +3698,19 @@ static void _testNodeServe(BWTestNode *node, int fd)
             UInt256Set(&inv[5], txHash);
             if (! _testSend(fd, MSG_INV, inv, sizeof(inv))) break;
             lastRelay = time(NULL);
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+
+        if (node->reannounce && handshake &&
+            (now.tv_sec - lastAnnounce.tv_sec)*1000 + (now.tv_nsec - lastAnnounce.tv_nsec)/1000000 >= 100) {
+            uint8_t inv[37];
+
+            inv[0] = 1;
+            UInt32SetLE(&inv[1], 2); // inv_block
+            UInt256Set(&inv[5], _testChain.hashes[_testTip]);
+            if (! _testSend(fd, MSG_INV, inv, sizeof(inv))) break;
+            lastAnnounce = now;
         }
 
         if (handshake && ! UInt256Eq(announced, _testChain.hashes[_testTip])) { // a new tip, or the tip of a new branch
@@ -4077,6 +4092,78 @@ done:
     return r;
 }
 
+// a restore from a key time well after the chain's start: headers up to a week before it join the chain directly, so
+// no headers wait in cfHeaders. the two nodes that aren't the download peer announce the tip every 100ms, as every peer
+// on the real network announces each new block. none of that may start a second header stream: all the nodes together
+// serve each header about once (a phone restoring this way downloaded the whole chain from all six peers at once)
+static int _testNodeHeaderStreams(const BRChainParams *params, uint32_t start)
+{
+    int r = 1;
+    UInt512 seed = UINT512_ZERO;
+    BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
+    BWTestNode nodes[3];
+    BRPeer peers[3];
+    size_t n = sizeof(nodes)/sizeof(*nodes), started = 0;
+    // headers more than a week before the key time join the chain directly, past height ~4000 they wait for filters
+    uint32_t keyTime = start + 150*4000 + 7*24*60*60;
+
+    memset(nodes, 0, sizeof(nodes));
+    _testTip = BW_TEST_CHAIN_LENGTH;
+    _testHeadersServed = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        nodes[i].handshakeDelay = (i == 0) ? 0 : 300; // nodes[0] is the download peer
+        nodes[i].reannounce = (i > 0);
+        if (! _testNodeStart(&nodes[i])) break;
+        started++;
+        memset(&peers[i], 0, sizeof(peers[i]));
+        peers[i].address.u16[5] = 0xffff;
+        peers[i].address.u8[12] = 127, peers[i].address.u8[15] = 1;
+        peers[i].port = nodes[i].port;
+        peers[i].services = BW_TEST_NODE_SERVICES;
+        peers[i].timestamp = (uint64_t)time(NULL);
+    }
+
+    if (started < n) r = 0, fprintf(stderr, "\n***FAILED*** %s: couldn't start the test nodes\n", __func__);
+
+    BRPeerManager *manager = BRPeerManagerNew(params, wallet, keyTime, NULL, 0, NULL, 0,
+                                              BLOOM_DEFAULT_FALSEPOSITIVE_RATE);
+
+    _testSynced = 0, _testSyncError = 0;
+    BRPeerManagerSetCallbacks(manager, NULL, _testNoop, _testSyncStopped, _testNoop, _testSaveBlocks, _testSavePeers,
+                              _testReachable, NULL);
+    BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
+    BWPeerManagerSetFilterMode(manager, BWFilterModeCompact);
+    if (r) BRPeerManagerConnect(manager);
+
+    for (int t = 0; r && t < BW_TEST_SYNC_SECONDS*10; t++) {
+        if (_testSynced && BRPeerManagerLastBlockHeight(manager) == BW_TEST_CHAIN_LENGTH) break;
+        if (_testSyncError) _testSyncError = 0, BRPeerManagerConnect(manager); // a node dropped, try again
+        usleep(100000);
+    }
+
+    if (r && BRPeerManagerLastBlockHeight(manager) != BW_TEST_CHAIN_LENGTH)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s: synced to %"PRIu32" of %d\n", __func__,
+                       BRPeerManagerLastBlockHeight(manager), BW_TEST_CHAIN_LENGTH);
+
+    // a second stream serves most of the chain again. allow one batch for a request that crossed a reply
+    if (r && _testHeadersServed > BW_TEST_CHAIN_LENGTH + BW_MAX_CFHEADERS_REQUEST)
+        r = 0, fprintf(stderr, "\n***FAILED*** %s: %zu headers served for a chain of %d\n", __func__,
+                       (size_t)_testHeadersServed, BW_TEST_CHAIN_LENGTH);
+
+    BRPeerManagerDisconnect(manager);
+    BRPeerManagerFree(manager);
+
+    for (size_t i = 0; i < started; i++) {
+        nodes[i].stop = 1;
+        pthread_join(nodes[i].thread, NULL);
+        close(nodes[i].fd);
+    }
+
+    BRWalletFree(wallet);
+    return r;
+}
+
 int BWPeerManagerCompactFilterNodeTests()
 {
     int r = 1;
@@ -4100,6 +4187,8 @@ int BWPeerManagerCompactFilterNodeTests()
     if (! _testNodeSync(&params, start, 0, BW_TEST_CHAIN_LENGTH + 1, 1, 0)) r = 0;
     // a tx the network never relays back times out, while compact filter replies keep arriving
     if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 1)) r = 0;
+    // other peers' block announcements don't start more header streams while headers join the chain directly
+    if (! _testNodeHeaderStreams(&params, start)) r = 0;
     // a taller branch replaces the last 60 blocks, which hold one of the wallet's transactions, in both modes
     if (! _testNodeReorg(&params, start, BWFilterModeCompact, 1)) r = 0;
     if (! _testNodeReorg(&params, start, BWFilterModeBloom, 1)) r = 0;
