@@ -3538,7 +3538,9 @@ static int _BRPeerManagerVerifyBlock(BRPeerManager *manager, BRMerkleBlock *bloc
     return r;
 }
 
-static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
+// adds one relayed block to the chain and returns the orphan it connects, if any. sets *drain unless the block went to
+// the privacy shield's comparison buffer
+static BRMerkleBlock *_peerRelayedBlockOne(void *info, BRMerkleBlock *block, int *drain)
 {
     BRPeer *peer = ((BRPeerCallbackInfo *)info)->peer;
     BRPeerManager *manager = ((BRPeerCallbackInfo *)info)->manager;
@@ -3569,7 +3571,8 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
         // We don't process this block into the chain — the primary download peer does that.
         // We just keep the tx hash list for cross-validation.
         BRMerkleBlockFree(block);
-        return;
+        *drain = 0;
+        return NULL;
     }
 
     // === PRIMARY download peer / normal peers: original block processing ===
@@ -3840,8 +3843,24 @@ static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
         manager->txStatusUpdate(manager->info); // notify that transaction confirmations may have changed
     }
 
-    if (next) _peerRelayedBlock(info, next);
-    _BWCfDrain(info); // compact filter blocks a new header made ready, does nothing while already draining
+    *drain = 1;
+    return next;
+}
+
+static void _peerRelayedBlock(void *info, BRMerkleBlock *block)
+{
+    size_t drains = 0;
+    int drain = 0;
+
+    // a loop, not recursion per connected orphan: a long orphan chain overflowed the peer thread's stack
+    while (block) {
+        block = _peerRelayedBlockOne(info, block, &drain);
+        if (drain) drains++;
+    }
+
+    // compact filter blocks a new header made ready, does nothing while already draining. as before, once per block
+    // and after the whole orphan chain is in
+    while (drains-- > 0) _BWCfDrain(info);
 }
 
 static void _peerDataNotfound(void *info, const UInt256 txHashes[], size_t txCount,
