@@ -4245,6 +4245,89 @@ static int _testNodeHeaderStreams(const BRChainParams *params, uint32_t start)
     return r;
 }
 
+typedef struct {
+    BRPeerManager *manager;
+    volatile int done;
+} BWTestDisconnect;
+
+static void *_testDisconnectThread(void *arg)
+{
+    BWTestDisconnect *d = arg;
+
+    BRPeerManagerDisconnect(d->manager);
+    d->done = 1;
+    return NULL;
+}
+
+// BRPeerManagerDisconnect() right after BRPeerManagerConnect(), as an app does when it reconnects twice in a row, finds
+// peer threads that haven't opened their sockets yet. they connect anyway, and the disconnect must still return
+static int _testNodeDisconnectRace(const BRChainParams *params, uint32_t start)
+{
+    int r = 1, hung = 0;
+    UInt512 seed = UINT512_ZERO;
+    BRWallet *wallet = BRWalletNew(NULL, 0, BRBIP32MasterPubKey(&seed, sizeof(seed)));
+    BWTestNode nodes[3];
+    BRPeer peers[3];
+    size_t n = sizeof(nodes)/sizeof(*nodes), started = 0;
+
+    memset(nodes, 0, sizeof(nodes));
+    _testTip = BW_TEST_CHAIN_LENGTH;
+
+    for (size_t i = 0; i < n; i++) {
+        if (! _testNodeStart(&nodes[i])) break;
+        started++;
+        memset(&peers[i], 0, sizeof(peers[i]));
+        peers[i].address.u16[5] = 0xffff;
+        peers[i].address.u8[12] = 127, peers[i].address.u8[15] = 1;
+        peers[i].port = nodes[i].port;
+        peers[i].services = BW_TEST_NODE_SERVICES;
+        peers[i].timestamp = (uint64_t)time(NULL);
+    }
+
+    if (started < n) r = 0, fprintf(stderr, "\n***FAILED*** %s: couldn't start the test nodes\n", __func__);
+
+    BRPeerManager *manager = BRPeerManagerNew(params, wallet, start, NULL, 0, NULL, 0, BLOOM_DEFAULT_FALSEPOSITIVE_RATE);
+    BWTestDisconnect d = { manager, 0 };
+    pthread_t thread;
+
+    _testSynced = 0, _testSyncError = 0;
+    BRPeerManagerSetCallbacks(manager, NULL, _testNoop, _testSyncStopped, _testNoop, _testSaveBlocks, _testSavePeers,
+                              _testReachable, NULL);
+    BWPeerManagerSetCompactFilterApiPeers(manager, peers, started);
+    BWPeerManagerSetFilterMode(manager, BWFilterModeCompact);
+
+    for (int round = 0; r && round < 20; round++) {
+        BRPeerManagerConnect(manager);
+        d.done = 0;
+        if (pthread_create(&thread, NULL, _testDisconnectThread, &d) != 0) { r = 0; break; }
+        for (int t = 0; ! d.done && t < 100; t++) usleep(100000);
+
+        if (! d.done) {
+            r = 0, hung = 1;
+            fprintf(stderr, "\n***FAILED*** %s: disconnect still waiting after 10s in round %d, %zu peer(s) connected\n",
+                    __func__, round, BRPeerManagerPeerCount(manager));
+        }
+
+        if (hung) { // dropping the nodes' connections ends the peer threads it's waiting for
+            for (size_t i = 0; i < started; i++) nodes[i].stop = 1;
+        }
+
+        pthread_join(thread, NULL);
+    }
+
+    BRPeerManagerDisconnect(manager);
+    BRPeerManagerFree(manager);
+
+    for (size_t i = 0; i < started; i++) {
+        nodes[i].stop = 1;
+        pthread_join(nodes[i].thread, NULL);
+        close(nodes[i].fd);
+    }
+
+    BRWalletFree(wallet);
+    return r;
+}
+
 int BWPeerManagerCompactFilterNodeTests()
 {
     int r = 1;
@@ -4270,6 +4353,8 @@ int BWPeerManagerCompactFilterNodeTests()
     if (! _testNodeSync(&params, start, 0, BW_TEST_WINDOW, 0, 1)) r = 0;
     // other peers' block announcements don't start more header streams while headers join the chain directly
     if (! _testNodeHeaderStreams(&params, start)) r = 0;
+    // a disconnect right after a connect returns, though the new peers' threads open their sockets after it
+    if (! _testNodeDisconnectRace(&params, start)) r = 0;
     // a taller branch replaces the last 60 blocks, which hold one of the wallet's transactions, in both modes
     if (! _testNodeReorg(&params, start, BWFilterModeCompact, 1)) r = 0;
     if (! _testNodeReorg(&params, start, BWFilterModeBloom, 1)) r = 0;

@@ -1152,7 +1152,7 @@ static int _BRPeerOpenSocket(BRPeer *peer, int domain, double timeout, int *erro
     struct timeval tv;
     fd_set fds;
     socklen_t addrLen, optLen;
-    int count, arg = 0, err = 0, on = 1, r = 1;
+    int count, arg = 0, err = 0, on = 1, r = 1, fd;
 
     ctx->socket = socket(domain, SOCK_STREAM, 0);
     
@@ -1203,10 +1203,12 @@ static int _BRPeerOpenSocket(BRPeer *peer, int domain, double timeout, int *erro
             tv.tv_sec = timeout;
             tv.tv_usec = (long)(timeout*1000000) % 1000000;
             FD_ZERO(&fds);
-            FD_SET(ctx->socket, &fds);
-            count = select(ctx->socket + 1, NULL, &fds, NULL, &tv);
+            fd = ctx->socket; // BRPeerDisconnect() may have set it to -1 from another thread, and FD_SET(-1) is undefined
+            if (fd >= 0) FD_SET(fd, &fds);
+            count = (fd >= 0) ? select(fd + 1, NULL, &fds, NULL, &tv) : -1;
+            if (fd < 0) errno = ENOTCONN;
 
-            if (count <= 0 || getsockopt(ctx->socket, SOL_SOCKET, SO_ERROR, &err, &optLen) < 0 || err) {
+            if (count <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &optLen) < 0 || err) {
                 if (count == 0) err = ETIMEDOUT;
                 if (count < 0 || ! err) err = errno;
                 r = 0;
@@ -1345,8 +1347,9 @@ static void *_peerThreadRoutine(void *arg)
         free(payload);
     }
     
-    socket = ctx->socket;
-    ctx->socket = -1;
+    // take the socket atomically, BRPeerDisconnect() may be closing it on another thread, and a second close() could
+    // close a descriptor that was already reused
+    socket = __atomic_exchange_n(&ctx->socket, -1, __ATOMIC_SEQ_CST);
     ctx->status = BRPeerStatusDisconnected;
     if (socket >= 0) close(socket);
     peer_log(peer, "disconnected");
@@ -1504,10 +1507,11 @@ void BRPeerConnect(BRPeer *peer)
 void BRPeerDisconnect(BRPeer *peer)
 {
     BRPeerContext *ctx = (BRPeerContext *)peer;
-    int socket = ctx->socket;
+    // taken atomically so this and the peer thread's own teardown never both close it. BRPeerManagerDisconnect() may
+    // call this repeatedly while the peer thread is exiting
+    int socket = __atomic_exchange_n(&ctx->socket, -1, __ATOMIC_SEQ_CST);
 
     if (socket >= 0) {
-        ctx->socket = -1;
         if (shutdown(socket, SHUT_RDWR) < 0) peer_log(peer, "%s", strerror(errno));
         close(socket);
     }

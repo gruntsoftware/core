@@ -4531,6 +4531,15 @@ void BRPeerManagerDisconnect(BRPeerManager *manager)
     while (peerThreadCount > 0 || dnsThreadCount > 0) {
         nanosleep(&ts, NULL); // pthread_yield() isn't POSIX standard :(
         pthread_mutex_lock(&manager->lock);
+
+        // BRPeerDisconnect() only closes a socket that's open. a peer whose thread was started by a connect just before
+        // this disconnect may not have opened its socket yet, so the call above did nothing and it connects anyway: its
+        // thread never exits and this loop never ends. disconnect again until every peer thread is gone, which is a no-op
+        // for peers that are already closing. maxConnectCount is 0, so no new peers join connectedPeers meanwhile
+        for (size_t i = array_count(manager->connectedPeers); i > 0; i--) {
+            BRPeerDisconnect(manager->connectedPeers[i - 1]);
+        }
+
         peerThreadCount = manager->peerThreadCount;
         dnsThreadCount = manager->dnsThreadCount;
         pthread_mutex_unlock(&manager->lock);
